@@ -4,32 +4,7 @@ use std::path::PathBuf;
 use walkdir::WalkDir;
 
 fn is_server_asset(rel: &str) -> bool {
-    if rel.starts_with("respack/") || rel.starts_with("rank/") || rel.starts_with("mod/") {
-        return true;
-    }
-    matches!(
-        rel,
-        "font.ttf"
-            | "bold.ttf"
-            | "phigros.ttf"
-            | "noto_sc_regular.ttf"
-            | "noto_sc_bold.ttf"
-            | "background.jpg"
-            | "icon.png"
-            | "ending.ogg"
-            | "bgm.ogg"
-            | "button.ogg"
-            | "button_large.ogg"
-            | "switch.ogg"
-            | "click.ogg"
-            | "drag.ogg"
-            | "flick.ogg"
-            | "back.png"
-            | "retry.png"
-            | "resume.png"
-            | "proceed.png"
-            | "player.jpg"
-    )
+    rel != "icon.ico" && !rel.ends_with(".bak")
 }
 
 fn main() {
