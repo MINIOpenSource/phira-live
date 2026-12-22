@@ -1,0 +1,68 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "module description"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "description"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Phira"
+    },
+    {
+      "name": "input_dialog_title_password",
+      "value": "Enter Password"
+    },
+    {
+      "name": "input_dialog_title_content",
+      "value": "Enter Content"
+    },
+    {
+      "name": "input_dialog_placeholder_password",
+      "value": "Enter your password..."
+    },
+    {
+      "name": "permission_reason_intercept_input",
+      "value": "permission reason intercept input"
+    },
+    {
+      "name": "input_dialog_placeholder_content",
+      "value": "Enter content..."
+    },
+    {
+      "name": "button_cancel",
+      "value": "Cancel"
+    },
+    {
+      "name": "button_confirm",
+      "value": "Confirm"
+    },
+    {
+      "name": "crash_dialog_title",
+      "value": "Game Crash Notice"
+    },
+    {
+      "name": "crash_dialog_message",
+      "value": "The game crashed during your last play session. Please consider exporting the crash log and reporting it to the developers to help diagnose the issue. Thank you for your support!"
+    },
+    {
+      "name": "crash_dialog_button_export",
+      "value": "Export Log"
+    },
+    {
+      "name": "crash_dialog_button_close",
+      "value": "Close"
+    },
+    {
+      "name": "crash_toast_export_success",
+      "value": "Crash log exported"
+    },
+    {
+      "name": "crash_toast_export_failed",
+      "value": "Failed to export crash log"
+    }
+  ]
+}

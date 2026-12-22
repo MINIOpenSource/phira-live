@@ -1,0 +1,32 @@
+# Rust / Build outputs
+/target/
+**/target/
+/release/
+/dist/
+/apps/client-core/dist/
+
+# Platform build artifacts & caches
+/platforms/android/build/
+/platforms/android/*.apk
+/platforms/android/*.idsig
+/platforms/android/*.jks
+/platforms/ohos/.hvigor/
+/platforms/ohos/build/
+/platforms/ohos/entry/build/
+/platforms/ohos/oh_modules/
+/platforms/ohos/entry/oh_modules/
+/platforms/ohos/entry/libs/arm64-v8a/libphira.so
+/platforms/ohos/entry/src/main/resources/resfile/assets/
+/platforms/ohos/*.hap
+/platforms/ios/build/
+/platforms/ios/phira.xcodeproj/xcuserdata/
+/platforms/ios/xcode/LocalSigning.xcconfig
+
+# Runtime data & OS junk
+/data/
+/cache/
+*.log
+*.bak
+.DS_Store
+Thumbs.db
+/.idea/

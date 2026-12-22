@@ -1,0 +1,17 @@
+[package]
+name = "phira-live-client"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+phira = { workspace = true, features = ["video"] }
+prpr = { workspace = true, features = ["log", "video", "client"] }
+zstd = "0.13"
+
+[build-dependencies]
+walkdir = { workspace = true }
+zstd = "0.13"
+
+[lints]
+workspace = true

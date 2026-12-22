@@ -1,0 +1,34 @@
+del-confirm = Устгахдаа итгэлтэй байна уу?
+del-confirm-content = Үйлдлийг буцаах боломжгүй.
+cancel = Цуцлах
+confirm = За
+release-to-refresh = Шинэчлэхийн тулд суллана уу
+switch-on = On
+switch-off = Off
+chart-ranked = Үнэлгээтэй
+chart-special = Тусгай
+chart-unstable = Тогтворгүй
+list-empty = Юу ч байхгүй
+tos-and-policy = Үйлчилгээний нөхцөл ба нууцлалтын бодлого
+tos-and-policy-desc = TeamFlos гаргасан Phira-гийн онлайн үйлчилгээг ашиглахаас өмнө та манай үйлчилгээний нөхцөл болон нууцлалын бодлогыг уншиж зөвшөөрөх шаардлагатай.
+tos-deny = Татгалзах
+tos-accept = Зөвшөөрөх
+tos-link-terms = Үйлчилгээний нөхцөл
+tos-link-privacy = Нууцлалын бодлого
+fetch-tos-policy-failed = Үйлчилгээний нөхцөл болон нууцлалын бодлогыг татахад алдаа гарлаа
+warn-deny-tos-policy = Онлайн үйлчилгээг ашиглахын тулд нөхцөлийг зөвшөөрнө үү
+open-in-web = Вэбээр нээх
+hykb-login-cancelled = 3839 Games рүү нэвтрэх үйл цуцлагдлаа
+favorites-online-only = Зөвхөн онлайн chart-ыг онлайн дуртай жагсаалтад нэмэх боломжтой. Орон нутгийн chart-ууд: { $charts }
+favorites = Дуртай
+
+crash-title = Phira гэнэт зогслоо
+crash-message = Тоглоомд гэнэтийн алдаа гарсан тул аюулгүй үргэлжлүүлэх боломжгүй. Асуудлын шалтгааныг олоход туслахын тулд сүүлийн логийг экспортлож болно.
+crash-summary = Алдаа: { $error }
+crash-log-retention = Сүүлийн долоон өдрийн логийг хадгална. Бүртгэлийн нэвтрэх мэдээлэл болон кэшлэгдсэн нөөцүүд орохгүй.
+crash-export = Лог экспортлох
+crash-exit = Аюулгүй гарах
+crash-exporting = Логийг бэлтгэж байна...
+crash-exported = Логийг хуваалцахад бэлэн боллоо.
+crash-export-failed = Логийг экспортлож чадсангүй
+

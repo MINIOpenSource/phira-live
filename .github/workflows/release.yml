@@ -1,0 +1,358 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '[0-9]*'
+      - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.2.1)'
+        required: true
+        default: '0.2.1'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.version }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: win-x64
+          save-if: true
+
+      - name: Build PLS & PLC (Windows single-file)
+        shell: pwsh
+        env:
+          PHIRA_LIVE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          .\scripts\build-win-server.ps1 -Version "${{ needs.meta.outputs.version }}"
+          .\scripts\build-win-client.ps1 -Version "${{ needs.meta.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: |
+            release/PLS-${{ needs.meta.outputs.version }}.exe
+            release/PLC-${{ needs.meta.outputs.version }}.exe
+          if-no-files-found: error
+
+  android:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+          save-if: true
+
+      - name: Ensure Android SDK & NDK
+        id: sdk
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
+          NDK="$SDK/ndk/27.2.12479018"
+          echo "sdk=$SDK" >> "$GITHUB_OUTPUT"
+          echo "ndk=$NDK" >> "$GITHUB_OUTPUT"
+
+      - name: Build libphira.so (arm64-v8a)
+        env:
+          PHIRA_LIVE_VERSION: ${{ needs.meta.outputs.version }}
+          ANDROID_NDK: ${{ steps.sdk.outputs.ndk }}
+          ANDROID_NDK_HOME: ${{ steps.sdk.outputs.ndk }}
+          CC_aarch64_linux_android: ${{ steps.sdk.outputs.ndk }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
+          CXX_aarch64_linux_android: ${{ steps.sdk.outputs.ndk }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++
+          AR_aarch64_linux_android: ${{ steps.sdk.outputs.ndk }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.sdk.outputs.ndk }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
+        run: |
+          cargo build --release --target aarch64-linux-android -p phira --lib
+
+      - name: Package PLC APK
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          SDK: ${{ steps.sdk.outputs.sdk }}
+          NDK: ${{ steps.sdk.outputs.ndk }}
+        run: |
+          set -euo pipefail
+          BT="$SDK/build-tools/35.0.0"
+          JAR="$SDK/platforms/android-35/android.jar"
+          PROJ="platforms/android"
+          OUT="$PROJ/build"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/res_flat" "$OUT/classes" "$OUT/dex" release
+
+          "$BT/aapt2" compile --dir "$PROJ/res" -o "$OUT/res_flat/res.zip"
+          "$BT/aapt2" link -I "$JAR" --manifest "$PROJ/AndroidManifest.xml" -R "$OUT/res_flat/res.zip" --java "$OUT/gen" -o "$OUT/base.apk"
+
+          javac --release 11 -classpath "$JAR" -d "$OUT/classes" \
+            "$PROJ/src/moe/mivik/inputbox/InputBox.java" \
+            "$PROJ/src/quad_native/QuadNative.java" \
+            "$PROJ/src/org/minisvc/phiralive/MainActivity.java"
+
+          CLASS_FILES=$(find "$OUT/classes" -name "*.class")
+          "$BT/d8" --lib "$JAR" --min-api 26 --output "$OUT/dex" $CLASS_FILES
+
+          cp "$OUT/base.apk" "$OUT/unaligned.apk"
+          python3 - <<'PY'
+          import os, zipfile
+          out = "platforms/android/build"
+          ndk = os.environ["NDK"]
+          cxx = os.path.join(ndk, "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so")
+          so = "target/aarch64-linux-android/release/libphira.so"
+          no_comp = {".ogg", ".png", ".jpg", ".jpeg", ".webp", ".ttf", ".otf"}
+          with zipfile.ZipFile(os.path.join(out, "unaligned.apk"), "a") as zf:
+              zf.write(os.path.join(out, "dex/classes.dex"), "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
+              zf.write(cxx, "lib/arm64-v8a/libc++_shared.so", compress_type=zipfile.ZIP_STORED)
+              zf.write(so, "lib/arm64-v8a/libphira.so", compress_type=zipfile.ZIP_STORED)
+              for root, _, files in os.walk("assets"):
+                  for f in files:
+                      if f == "icon.ico" or f.endswith(".bak"):
+                          continue
+                      full = os.path.join(root, f)
+                      rel = os.path.relpath(full, "assets").replace("\\", "/")
+                      ext = os.path.splitext(f)[1].lower()
+                      ct = zipfile.ZIP_STORED if ext in no_comp else zipfile.ZIP_DEFLATED
+                      zf.write(full, f"assets/{rel}", compress_type=ct)
+          PY
+
+          "$BT/zipalign" -f -p 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
+          keytool -genkeypair -v -keystore "$OUT/debug.jks" -storepass phiralive -keypass phiralive \
+            -alias phiralive -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Phira Live, OU=MINIOpenSource, O=PhiraLive, L=CN, S=CN, C=CN"
+          "$BT/apksigner" sign --ks "$OUT/debug.jks" --ks-pass pass:phiralive --key-pass pass:phiralive \
+            --out "release/PLC-${VERSION}.apk" "$OUT/aligned.apk"
+          rm -f "release/PLC-${VERSION}.apk.idsig"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release/PLC-${{ needs.meta.outputs.version }}.apk
+          if-no-files-found: error
+
+  ios:
+    needs: meta
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-arm64
+          save-if: true
+
+      - name: Build iOS arm64 binary
+        env:
+          PHIRA_LIVE_VERSION: ${{ needs.meta.outputs.version }}
+          IPHONEOS_DEPLOYMENT_TARGET: '13.0'
+        run: |
+          cargo build --release --target aarch64-apple-ios -p phira --bin phira-live-ios
+
+      - name: Package Unsigned PLC IPA
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="platforms/ios/build"
+          APP="$STAGE/Payload/PhiraLive.app"
+          rm -rf "$STAGE"
+          mkdir -p "$APP/assets" release
+
+          cp "target/aarch64-apple-ios/release/phira-live-ios" "$APP/PhiraLive"
+          chmod +x "$APP/PhiraLive"
+
+          cp "platforms/ios/Info.plist" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$APP/Info.plist"
+
+          xcrun actool "platforms/ios/xcode/Assets.xcassets" \
+            --compile "$APP" \
+            --platform iphoneos \
+            --minimum-deployment-target 13.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$STAGE/assetcatalog.plist"
+
+          if [ -f "$STAGE/assetcatalog.plist" ]; then
+            /usr/libexec/PlistBuddy -c "Merge $STAGE/assetcatalog.plist" "$APP/Info.plist" || true
+          fi
+
+          xcrun ibtool --compile "$APP/LaunchScreen.storyboardc" \
+            --platform iphoneos \
+            --minimum-deployment-target 13.0 \
+            "platforms/ios/xcode/LaunchScreen.storyboard"
+
+          rsync -a --exclude='icon.ico' --exclude='*.bak' assets/ "$APP/assets/"
+
+          IPA_OUT="$PWD/release/PLC-${VERSION}.ipa"
+          (cd "$STAGE" && zip -qry "$IPA_OUT" Payload)
+          ls -lh "$IPA_OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: release/PLC-${{ needs.meta.outputs.version }}.ipa
+          if-no-files-found: error
+
+  ohos:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev jq ninja-build
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Setup HarmonyOS SDK & CLI
+        uses: ErBWs/setup-ohos@v2
+        with:
+          cache: true
+
+      - name: Setup Rust (aarch64-unknown-linux-ohos)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ohos-arm64
+          save-if: true
+
+      - name: Cache ohrs & ohpm
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/ohrs
+            ~/.ohpm
+          key: ohos-tools-v1
+
+      - name: Install ohrs
+        run: |
+          if ! command -v ohrs >/dev/null 2>&1; then
+            cargo install ohrs --locked
+          fi
+
+      - name: Build libphira.so (HarmonyOS arm64)
+        env:
+          PHIRA_LIVE_VERSION: ${{ needs.meta.outputs.version }}
+          CMAKE: ${{ env.OHOS_NDK_HOME }}/native/build-tools/cmake/bin/cmake
+          CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_ohos: ${{ env.OHOS_NDK_HOME }}/native/build/cmake/ohos.toolchain.cmake
+          CMAKE_GENERATOR: Ninja
+          CMAKE_MAKE_PROGRAM: ${{ env.OHOS_NDK_HOME }}/native/build-tools/cmake/bin/ninja
+        run: |
+          cd apps/client-core
+          ohrs build --release --arch arm64
+
+      - name: Package Unsigned PLC HAP
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          DEVECO_SDK_HOME: ${{ env.HOS_SDK_HOME }}
+        run: |
+          set -euo pipefail
+          mkdir -p platforms/ohos/entry/libs/arm64-v8a platforms/ohos/entry/src/main/resources/resfile/assets release
+          cp apps/client-core/dist/arm64-v8a/libphira.so platforms/ohos/entry/libs/arm64-v8a/libphira.so
+          rsync -a --exclude='icon.ico' --exclude='*.bak' assets/ platforms/ohos/entry/src/main/resources/resfile/assets/
+
+          cd platforms/ohos
+          ohpm config set registry https://ohpm.openharmony.cn/ohpm/
+          ohpm install --all
+          hvigorw assembleHap --mode module -p product=default --no-daemon --stacktrace
+          cp entry/build/default/outputs/default/entry-default-unsigned.hap "../../release/PLC-${VERSION}.hap"
+          ls -lh "../../release/PLC-${VERSION}.hap"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ohos-hap
+          path: release/PLC-${{ needs.meta.outputs.version }}.hap
+          if-no-files-found: error
+
+  publish:
+    needs: [meta, windows, android, ios, ohos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List Release Assets
+        run: ls -lh dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Phira Live ${{ needs.meta.outputs.version }}
+          files: dist/*
+          generate_release_notes: false
+          body: |
+            Phira Live ${{ needs.meta.outputs.version }}
+
+            - `PLS-${{ needs.meta.outputs.version }}.exe`：Windows Server
+            - `PLC-${{ needs.meta.outputs.version }}.exe`：Windows Client
+            - `PLC-${{ needs.meta.outputs.version }}.apk`：Android (arm64)
+            - `PLC-${{ needs.meta.outputs.version }}.hap`：HarmonyOS (arm64，未签名)
+            - `PLC-${{ needs.meta.outputs.version }}.ipa`：iOS / iPadOS (arm64，未签名)
