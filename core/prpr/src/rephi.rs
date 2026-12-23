@@ -139,6 +139,17 @@ pub fn take_offline_render_config() -> Option<OfflineRenderConfig> {
         .and_then(|c| c.lock().ok().and_then(|mut g| g.take()))
 }
 
+fn replays_dir_path() -> PathBuf {
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos", target_arch = "wasm32")))]
+    {
+        crate::embedded_assets::desktop_app_dir("server").join("replays")
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos", target_arch = "wasm32"))]
+    {
+        PathBuf::from("replays")
+    }
+}
+
 pub fn save_rephi(
     chart_dir: &Path,
     chart_hash: &str,
@@ -146,7 +157,7 @@ pub fn save_rephi(
     config: &Config,
     raw_frames: &[Vec<u8>],
 ) -> Result<PathBuf> {
-    let replays_dir = PathBuf::from("replays");
+    let replays_dir = replays_dir_path();
     std::fs::create_dir_all(&replays_dir)?;
     #[cfg(not(target_arch = "wasm32"))]
     let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
@@ -330,11 +341,7 @@ fn write_wav_stereo_16(path: &Path, frames: &[sasa::Frame], sample_rate: u32) ->
 }
 
 fn load_sfx_resampled(asset_name: &str, target_sr: u32) -> Option<Vec<sasa::Frame>> {
-    let candidates = [
-        PathBuf::from("assets").join(asset_name),
-        PathBuf::from(asset_name),
-    ];
-    let bytes = candidates.iter().find_map(|p| std::fs::read(p).ok())?;
+    let bytes = crate::embedded_assets::read_asset(asset_name)?;
     let (frames, sr) = sasa::AudioClip::decode(bytes).ok()?;
     if frames.is_empty() {
         return None;
@@ -1094,7 +1101,7 @@ const RESOLUTIONS: &[(u32, u32, &str)] = &[
 const FPS_OPTIONS: &[u32] = &[60, 120, 240];
 
 fn latest_rephi_file() -> Option<PathBuf> {
-    let dir = PathBuf::from("replays");
+    let dir = replays_dir_path();
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -1227,7 +1234,7 @@ impl Scene for OfflineRenderSetupScene {
             #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos", target_arch = "wasm32")))]
             {
                 let mut dialog = rfd::FileDialog::new().add_filter("Phira Replay", &["rephi"]);
-                let replays_dir = PathBuf::from("replays");
+                let replays_dir = replays_dir_path();
                 if replays_dir.exists() {
                     dialog = dialog.set_directory(&replays_dir);
                 }

@@ -113,6 +113,22 @@ enum State {
     Ending,
 }
 
+struct ExtraSlotView {
+    slot: u8,
+    cursor: usize,
+    note_judges: Vec<Vec<crate::judge::JudgeStatus>>,
+    line_caches: Vec<crate::core::JudgeLineCache>,
+    judge: Judge,
+    emitter: crate::core::ParticleEmitter,
+    bad_notes: Vec<BadNote>,
+    touches: Vec<(f32, f32)>,
+    chart_target: Option<crate::core::MSRenderTarget>,
+    last_vp: (i32, i32, i32, i32),
+    camera_vp: Option<(i32, i32, i32, i32)>,
+    camera_zoom_y: f32,
+    aspect_ratio: f32,
+}
+
 pub struct GameScene {
     should_exit: bool,
     next_scene: Option<NextScene>,
@@ -155,13 +171,12 @@ pub struct GameScene {
     fps_last_frame_time: f64,
 
     dead: bool,
+    audio_offloaded: bool,
     mirror_judge_cursor: usize,
-    offload_target: Option<crate::core::MSRenderTarget>,
-    last_offload_send_t: f64,
-    offload_bg_tex: Option<(u32, u32, Texture2D)>,
     tournament_waiting_start: bool,
     tournament_rendered_slot: Option<u8>,
     tournament_judge_cursor: usize,
+    tournament_extra_views: Vec<ExtraSlotView>,
 }
 
 impl Drop for GameScene {
@@ -176,6 +191,7 @@ macro_rules! reset {
         $self.bad_notes.clear();
         $self.judge.reset();
         $self.mirror_judge_cursor = 0;
+        $self.tournament_extra_views.clear();
         $self.chart.reset();
         $res.judge_line_color = $res.res_pack.info.color_perfect();
         $self.music.pause()?;
@@ -296,6 +312,7 @@ impl GameScene {
         }
 
         let info_offset = info.offset;
+        let audio_offloaded = crate::mirror::tablet_audio_offload_active() || cfg!(target_arch = "wasm32");
         let mut res = Resource::new(
             config,
             info,
@@ -309,7 +326,7 @@ impl GameScene {
         .context("Failed to load resources")?;
 
         // Prepare extra sfx from chart.hitsounds (skip when tablet audio is offloaded to PC)
-        if !crate::mirror::tablet_audio_offload_active() {
+        if !audio_offloaded {
             chart.hitsounds.drain().for_each(|(name, clip)| {
                 if let Ok(clip) = res.create_sfx(clip) {
                     res.extra_sfxs.insert(name, clip);
@@ -368,13 +385,12 @@ impl GameScene {
             fps_last_frame_time: 0.0,
 
             dead: false,
+            audio_offloaded,
             mirror_judge_cursor: 0,
-            offload_target: None,
-            last_offload_send_t: -1.0,
-            offload_bg_tex: None,
             tournament_waiting_start: false,
             tournament_rendered_slot: None,
             tournament_judge_cursor: 0,
+            tournament_extra_views: Vec::new(),
         };
         Ok(scene)
     }
@@ -394,7 +410,7 @@ impl GameScene {
         (screen_width() / screen_height()) / self.res.aspect_ratio
     }
 
-    fn ui(&mut self, ui: &mut Ui, tm: &mut TimeManager) -> Result<()> {
+    fn ui(&mut self, ui: &mut Ui, tm: &mut TimeManager, hide_bottom_meta: bool) -> Result<()> {
         let time = tm.now();
         let p = match self.state {
             State::Starting => {
@@ -459,8 +475,8 @@ impl GameScene {
             let show_acc = hud.map(|h| h.show_acc).unwrap_or(res.config.show_acc);
             let show_pause = !tournament_locked && hud.map(|h| h.show_pause).unwrap_or(true);
             let show_combo = hud.map(|h| h.show_combo).unwrap_or(true);
-            let show_name = hud.map(|h| h.show_name).unwrap_or(true);
-            let show_level = hud.map(|h| h.show_level).unwrap_or(true);
+            let show_name = !hide_bottom_meta && hud.map(|h| h.show_name).unwrap_or(true);
+            let show_level = !hide_bottom_meta && hud.map(|h| h.show_level).unwrap_or(true);
             let show_bar = hud.map(|h| h.show_progress_bar).unwrap_or(true);
 
             // score
@@ -944,13 +960,585 @@ impl GameScene {
         self.state = State::Playing;
         self.res.alpha = 1.0;
     }
+
+    fn swap_slot_view(&mut self, idx: usize) {
+        let extra = &mut self.tournament_extra_views[idx];
+        for ((line, saved_notes), saved_cache) in self
+            .chart
+            .lines
+            .iter_mut()
+            .zip(extra.note_judges.iter_mut())
+            .zip(extra.line_caches.iter_mut())
+        {
+            std::mem::swap(&mut line.cache, saved_cache);
+            for (note, saved_j) in line.notes.iter_mut().zip(saved_notes.iter_mut()) {
+                std::mem::swap(&mut note.judge, saved_j);
+            }
+        }
+        std::mem::swap(&mut self.judge, &mut extra.judge);
+        std::mem::swap(&mut self.res.emitter, &mut extra.emitter);
+        std::mem::swap(&mut self.bad_notes, &mut extra.bad_notes);
+        std::mem::swap(&mut self.touch_points, &mut extra.touches);
+        std::mem::swap(&mut self.res.chart_target, &mut extra.chart_target);
+        std::mem::swap(&mut self.res.last_vp, &mut extra.last_vp);
+        std::mem::swap(&mut self.res.camera.viewport, &mut extra.camera_vp);
+        std::mem::swap(&mut self.res.camera.zoom.y, &mut extra.camera_zoom_y);
+        std::mem::swap(&mut self.res.aspect_ratio, &mut extra.aspect_ratio);
+    }
+
+    fn refresh_judge_line_color(&mut self) {
+        let counts = self.judge.counts();
+        self.res.judge_line_color = if counts[2] + counts[3] == 0 && self.res.config.ap_fc_indicator {
+            if counts[1] == 0 {
+                self.res.res_pack.info.color_perfect()
+            } else {
+                self.res.res_pack.info.color_good()
+            }
+        } else {
+            WHITE
+        };
+        self.res.judge_line_color.a *= self.res.alpha;
+    }
+
+    fn update_chart_lines_for_swapped_slot(&mut self) {
+        for line in &mut self.chart.lines {
+            line.object.set_time(self.res.time);
+        }
+        let trs: Vec<_> = self
+            .chart
+            .lines
+            .iter()
+            .map(|it| it.now_transform(&self.res, &self.chart.lines))
+            .collect();
+        let rotations: Vec<_> = self
+            .chart
+            .lines
+            .iter()
+            .map(|it| it.fetch_rot(&self.chart.lines))
+            .collect();
+        for ((line, tr), rot) in self.chart.lines.iter_mut().zip(trs).zip(rotations) {
+            line.update(&mut self.res, tr, rot);
+        }
+    }
+
+    fn replay_slot_history_silently(&mut self, slot: u8, unified_t: f64) -> (usize, Vec<crate::mirror::MirrorJudgeEvent>) {
+        self.judge.reset();
+        self.bad_notes.clear();
+        for line in &mut self.chart.lines {
+            for note in &mut line.notes {
+                note.judge = crate::judge::JudgeStatus::NotJudged;
+            }
+            line.cache.reset(&line.notes);
+        }
+        for (_, st) in &mut self.judge.notes {
+            *st = 0;
+        }
+        let (new_cursor, hist_events) = crate::mirror::get_slot_judgements_up_to(slot, unified_t);
+        for jev in &hist_events {
+            match *jev {
+                crate::mirror::MirrorJudgeEvent::HoldStart {
+                    time: jt,
+                    line_id,
+                    note_id,
+                    perfect,
+                } => {
+                    if let Some(line) = self.chart.lines.get_mut(line_id as usize) {
+                        if let Some(note) = line.notes.get_mut(note_id as usize) {
+                            let hdiff = (jt - note.time).clamp(-0.5, 0.5);
+                            self.judge.record_timed_diff(hdiff);
+                            note.judge = crate::judge::JudgeStatus::Hold(perfect, jt, 0.0, false, f64::INFINITY);
+                        }
+                    }
+                }
+                crate::mirror::MirrorJudgeEvent::Judged {
+                    time: jt,
+                    line_id,
+                    note_id,
+                    kind,
+                    diff,
+                } => {
+                    let tj = crate::mirror::MirrorJudgeEvent::to_judgement(kind);
+                    if (line_id as usize) < self.chart.lines.len()
+                        && (note_id as usize) < self.chart.lines[line_id as usize].notes.len()
+                    {
+                        self.chart.lines[line_id as usize].notes[note_id as usize].judge =
+                            crate::judge::JudgeStatus::Judged;
+                        self.judge.commit(jt, tj, line_id, note_id, diff);
+                    }
+                }
+            }
+        }
+        for (line, (idx, st)) in self.chart.lines.iter().zip(self.judge.notes.iter_mut()) {
+            while idx.get(*st).is_some_and(|id| {
+                matches!(line.notes[*id as usize].judge, crate::judge::JudgeStatus::Judged)
+            }) {
+                *st += 1;
+            }
+        }
+        (new_cursor, hist_events)
+    }
+
+    fn apply_due_mirror_events(
+        &mut self,
+        due_events: Vec<crate::mirror::MirrorJudgeEvent>,
+        play_audio: bool,
+    ) {
+        for jev in due_events {
+            match jev {
+                crate::mirror::MirrorJudgeEvent::HoldStart {
+                    time: jt,
+                    line_id,
+                    note_id,
+                    perfect,
+                } => {
+                    if let Some(line) = self.chart.lines.get_mut(line_id as usize) {
+                        if let Some(note) = line.notes.get_mut(note_id as usize) {
+                            if matches!(note.judge, crate::judge::JudgeStatus::NotJudged) {
+                                let hdiff = (jt - note.time).clamp(-0.5, 0.5);
+                                self.judge.record_timed_diff(hdiff);
+                                if play_audio {
+                                    note.hitsound.play(&mut self.res);
+                                }
+                                note.judge = crate::judge::JudgeStatus::Hold(perfect, jt, 0.0, false, f64::INFINITY);
+                            }
+                        }
+                    }
+                }
+                crate::mirror::MirrorJudgeEvent::Judged {
+                    time: jt,
+                    line_id,
+                    note_id,
+                    kind,
+                    diff,
+                } => {
+                    let tj = crate::mirror::MirrorJudgeEvent::to_judgement(kind);
+                    if (line_id as usize) < self.chart.lines.len()
+                        && (note_id as usize) < self.chart.lines[line_id as usize].notes.len()
+                        && !matches!(
+                            self.chart.lines[line_id as usize].notes[note_id as usize].judge,
+                            crate::judge::JudgeStatus::Judged
+                        )
+                    {
+                        {
+                            let line = &mut self.chart.lines[line_id as usize];
+                            line.object.set_time(jt);
+                            let note = &mut line.notes[note_id as usize];
+                            note.object.set_time(jt);
+                            note.judge = crate::judge::JudgeStatus::Judged;
+                        }
+                        let line = &self.chart.lines[line_id as usize];
+                        let note = &line.notes[note_id as usize];
+                        let is_hold = matches!(note.kind, crate::core::NoteKind::Hold { .. });
+                        let line_tr = line.now_transform(&self.res, &self.chart.lines);
+                        self.judge.commit(jt, tj, line_id, note_id, diff);
+                        let play_sfx = match tj {
+                            crate::judge::Judgement::Perfect => {
+                                let rot = note.rotation(line);
+                                let color = note
+                                    .fx_color
+                                    .unwrap_or_else(|| self.res.res_pack.info.fx_perfect());
+                                let model = line_tr * note.object.now(&self.res);
+                                self.res.with_model(model, |res| res.emit_at_origin(rot, color));
+                                !is_hold
+                            }
+                            crate::judge::Judgement::Good => {
+                                let rot = note.rotation(line);
+                                let color = note
+                                    .fx_color
+                                    .unwrap_or_else(|| self.res.res_pack.info.fx_good());
+                                let model = line_tr * note.object.now(&self.res);
+                                self.res.with_model(model, |res| res.emit_at_origin(rot, color));
+                                !is_hold
+                            }
+                            crate::judge::Judgement::Bad => {
+                                if !is_hold {
+                                    let mut mat = line_tr;
+                                    if !note.above {
+                                        mat.append_nonuniform_scaling_mut(&Vector::new(1., -1.));
+                                    }
+                                    let incline_sin = line
+                                        .incline
+                                        .now_opt()
+                                        .map(|it| it.to_radians().sin())
+                                        .unwrap_or_default();
+                                    mat *= note.now_transform(
+                                        &self.res,
+                                        &line.ctrl_obj.borrow_mut(),
+                                        ((note.height - line.height.now() as f64)
+                                            / self.res.aspect_ratio as f64
+                                            * note.speed)
+                                            as f32,
+                                        incline_sin,
+                                    );
+                                    self.bad_notes.push(BadNote {
+                                        time: jt,
+                                        kind: note.kind.clone(),
+                                        matrix: mat,
+                                    });
+                                }
+                                false
+                            }
+                            crate::judge::Judgement::Miss => false,
+                        };
+                        if play_audio && play_sfx {
+                            let hs = self.chart.lines[line_id as usize].notes[note_id as usize]
+                                .hitsound
+                                .clone();
+                            hs.play(&mut self.res);
+                        }
+                    }
+                }
+            }
+        }
+        for (line, (idx, st)) in self.chart.lines.iter().zip(self.judge.notes.iter_mut()) {
+            while idx.get(*st).is_some_and(|id| {
+                matches!(line.notes[*id as usize].judge, crate::judge::JudgeStatus::Judged)
+            }) {
+                *st += 1;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_single_viewport(
+        &mut self,
+        tm: &mut TimeManager,
+        ui: &mut Ui,
+        sub_vp: (i32, i32, i32, i32),
+        full_h: i32,
+        dt: f32,
+        is_sub_viewport: bool,
+        hide_bottom_meta: bool,
+        emit_weblive: bool,
+    ) -> Result<()> {
+        let saved_vp = ui.viewport;
+        let saved_top = ui.top;
+        ui.viewport = sub_vp;
+        ui.top = sub_vp.3 as f32 / sub_vp.2.max(1) as f32;
+
+        self.refresh_judge_line_color();
+
+        let res = &mut self.res;
+        if !crate::rephi::is_offline_rendering() {
+            if let Some(global_rt) = crate::ui::get_global_ui_render_target() {
+                res.camera.render_target = Some(global_rt);
+            }
+        }
+        let asp = ui.viewport.2 as f32 / ui.viewport.3.max(1) as f32;
+        res.update_size(ui.viewport);
+        set_camera(&res.camera);
+
+        #[cfg(target_env = "ohos")]
+        if !is_sub_viewport {
+            crate::mirror::set_local_screen_size(ui.viewport.2.max(1) as u32, ui.viewport.3.max(1) as u32);
+        }
+
+        let msaa = res.config.sample_count > 1;
+        let has_active_effect = !res.no_effect
+            && (self.chart.extra.effects.iter().any(|e| e.is_active())
+                || self.effects.iter().any(|e| e.is_active()));
+        let use_target = res.chart_target.is_some() && (msaa || has_active_effect);
+
+        let sub_scissor = if is_sub_viewport && !use_target {
+            let top_y = (full_h - (sub_vp.1 + sub_vp.3)).max(0);
+            Some((sub_vp.0, top_y, sub_vp.2, sub_vp.3))
+        } else {
+            None
+        };
+
+        let chart_onto = if use_target {
+            res.chart_target
+                .as_ref()
+                .map(|it| if msaa { it.input() } else { it.output() })
+                .or(res.camera.render_target)
+        } else {
+            res.camera.render_target
+        };
+        push_camera_state();
+        set_camera(&Camera2D {
+            zoom: vec2(1., -asp),
+            viewport: if use_target { None } else { Some(ui.viewport) },
+            render_target: chart_onto,
+            ..Default::default()
+        });
+        self.gl.quad_gl.scissor(sub_scissor);
+        if use_target || !is_sub_viewport {
+            clear_background(BLACK);
+        } else {
+            let sh = 1.0 / asp.max(0.01);
+            draw_rectangle(-1.0, -sh, 2.0, sh * 2.0, BLACK);
+        }
+        draw_background(*res.background);
+        pop_camera_state();
+
+        let chart_target_vp = if use_target {
+            let vp = res.camera.viewport.unwrap();
+            let (fw, fh) = res.chart_target.as_ref().unwrap().dim();
+            let sx = fw as f32 / ui.viewport.2.max(1) as f32;
+            let sy = fh as f32 / ui.viewport.3.max(1) as f32;
+            Some((
+                ((vp.0 - ui.viewport.0) as f32 * sx).round() as i32,
+                ((vp.1 - ui.viewport.1) as f32 * sy).round() as i32,
+                (vp.2 as f32 * sx).round() as i32,
+                (vp.3 as f32 * sy).round() as i32,
+            ))
+        } else {
+            res.camera.viewport
+        };
+        self.gl.quad_gl.render_pass(chart_onto.map(|it| it.render_pass));
+        self.gl.quad_gl.viewport(chart_target_vp);
+        self.gl.quad_gl.scissor(sub_scissor);
+
+        let h = 1. / res.aspect_ratio;
+        draw_rectangle(-1., -h, 2., h * 2., Color::new(0., 0., 0., res.alpha * res.info.background_dim));
+
+        self.chart.render(ui, res);
+
+        if emit_weblive && crate::weblive::has_clients() {
+            let mut wl_lines = Vec::with_capacity(self.chart.lines.len().min(64));
+            let mut wl_notes = Vec::with_capacity(128);
+            let flip_x = if res.config.flip_x() { -1.0f32 } else { 1.0f32 };
+            for line in &self.chart.lines {
+                let pos = line.fetch_pos(res, &self.chart.lines);
+                let rot_rad = line.fetch_rot(&self.chart.lines).to_radians();
+                let alpha = line.object.alpha.now_opt().unwrap_or(1.0).clamp(0.0, 1.0);
+                let col = line.color.now_opt().unwrap_or(res.judge_line_color);
+                if alpha > 0.01 {
+                    wl_lines.push(crate::weblive::WebJudgeLine {
+                        x: pos.x * flip_x,
+                        y: pos.y,
+                        rot: rot_rad * flip_x,
+                        alpha,
+                        r: (col.r * 255.0).clamp(0.0, 255.0) as u8,
+                        g: (col.g * 255.0).clamp(0.0, 255.0) as u8,
+                        b: (col.b * 255.0).clamp(0.0, 255.0) as u8,
+                    });
+                }
+                let line_h = line.height.now() as f64;
+                let cos_r = rot_rad.cos();
+                let sin_r = rot_rad.sin();
+                for note in &line.notes {
+                    if matches!(note.judge, crate::judge::JudgeStatus::Judged) {
+                        continue;
+                    }
+                    if note.fake && note.time <= res.time {
+                        continue;
+                    }
+                    let dy = (note.height - line_h) as f32 * note.speed as f32;
+                    let (kind_u8, hold_len) = match note.kind {
+                        crate::core::NoteKind::Click => (0u8, 0.0f32),
+                        crate::core::NoteKind::Hold { end_height, end_time } => {
+                            if end_time <= res.time {
+                                continue;
+                            }
+                            let eff_h = line_h.max(note.height);
+                            (1u8, ((end_height - eff_h).max(0.0) as f32) * note.speed as f32)
+                        }
+                        crate::core::NoteKind::Drag => (2u8, 0.0f32),
+                        crate::core::NoteKind::Flick => (3u8, 0.0f32),
+                    };
+                    if dy < -0.05 && hold_len <= 0.001 {
+                        continue;
+                    }
+                    if dy > 2.4 {
+                        continue;
+                    }
+                    let lx = note.object.translation.0.now();
+                    let ly = dy.max(0.0) * if note.above { 1.0 } else { -1.0 };
+                    let wx = (pos.x + lx * cos_r - ly * sin_r) * flip_x;
+                    let wy = pos.y + lx * sin_r + ly * cos_r;
+                    let n_alpha = note.object.alpha.now_opt().unwrap_or(1.0).clamp(0.0, 1.0);
+                    wl_notes.push(crate::weblive::WebNote {
+                        x: wx,
+                        y: wy,
+                        rot: (rot_rad + if note.above { 0.0 } else { std::f32::consts::PI }) * flip_x,
+                        kind: kind_u8,
+                        multi: note.multiple_hint,
+                        hold_len,
+                        alpha: n_alpha,
+                    });
+                    if wl_notes.len() >= 240 {
+                        break;
+                    }
+                }
+            }
+            crate::weblive::push_prpr_frame(crate::weblive::WebPrprFrame {
+                aspect: res.aspect_ratio,
+                bg_dim: res.alpha * res.info.background_dim,
+                combo: self.judge.combo(),
+                score: self.judge.score(),
+                lines: wl_lines,
+                notes: wl_notes,
+                fx: Vec::new(),
+            });
+        }
+
+        self.gl.quad_gl.render_pass(if use_target {
+            res.chart_target
+                .as_ref()
+                .map(|it| it.output().render_pass)
+                .or_else(|| res.camera.render_pass())
+        } else {
+            res.camera.render_pass()
+        });
+        self.gl.quad_gl.scissor(sub_scissor);
+
+        self.bad_notes.retain(|dummy| dummy.render(res));
+        if res.config.particle {
+            res.emitter.draw(dt);
+        }
+        Judge::set_touch_viewport(self.res.camera.viewport);
+        let ui_res = self.ui(ui, tm, hide_bottom_meta).and_then(|_| self.overlay_ui(ui, tm));
+        Judge::set_touch_viewport(None);
+        self.gl.quad_gl.scissor(None);
+        if let Err(err) = ui_res {
+            ui.viewport = saved_vp;
+            ui.top = saved_top;
+            return Err(err);
+        }
+
+        if !is_sub_viewport && self.mode == GameMode::TweakOffset {
+            push_camera_state();
+            self.gl.quad_gl.viewport(None);
+            set_camera(&Camera2D {
+                zoom: vec2(1., -screen_aspect()),
+                render_target: if use_target {
+                    self.res.chart_target.as_ref().map(|it| it.output()).or(self.res.camera.render_target)
+                } else {
+                    self.res.camera.render_target
+                },
+                ..Default::default()
+            });
+            Judge::set_touch_viewport(Some(ui.viewport));
+            self.tweak_offset(ui, Self::interactive(&self.res, &self.state));
+            Judge::set_touch_viewport(None);
+            pop_camera_state();
+        }
+
+        if use_target && !self.res.no_effect && !self.effects.is_empty() {
+            push_camera_state();
+            set_camera(&Camera2D {
+                zoom: vec2(1., asp),
+                ..Default::default()
+            });
+            for e in &self.effects {
+                e.render(&mut self.res);
+            }
+            pop_camera_state();
+        }
+        if use_target {
+            if let Some(target) = &self.res.chart_target {
+                self.gl.flush();
+                push_camera_state();
+                self.gl.quad_gl.viewport(None);
+                set_camera(&Camera2D {
+                    zoom: vec2(1., asp),
+                    render_target: self.res.camera.render_target,
+                    viewport: Some(ui.viewport),
+                    ..Default::default()
+                });
+                draw_texture_ex(
+                    target.output().texture,
+                    -1.,
+                    -ui.top,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(2., ui.top * 2.)),
+                        ..Default::default()
+                    },
+                );
+                pop_camera_state();
+            }
+        }
+
+        ui.viewport = saved_vp;
+        ui.top = saved_top;
+        Ok(())
+    }
+
+    fn render_slot_into_rect(
+        &mut self,
+        tm: &mut TimeManager,
+        ui: &mut Ui,
+        slot: u8,
+        active_slot: u8,
+        rect: Rect,
+        full_vp: (i32, i32, i32, i32),
+        full_top: f32,
+        dt: f32,
+        is_sub_viewport: bool,
+        hide_bottom_meta: bool,
+    ) -> Result<(u32, f32, u32, [u32; 4])> {
+        let (fx, fy, fw, fh) = full_vp;
+        let sub_vp = if !is_sub_viewport {
+            full_vp
+        } else {
+            let vx = fx + (((rect.x + 1.0) * 0.5) * fw as f32).round() as i32;
+            let vw = (((rect.w * 0.5) * fw as f32).round() as i32).max(16);
+            let top_px = (((rect.y + full_top) / (2.0 * full_top).max(1e-4)) * fh as f32).round() as i32;
+            let vh = (((rect.h / (2.0 * full_top).max(1e-4)) * fh as f32).round() as i32).max(16);
+            let vy = (fy + fh - top_px - vh).max(fy);
+            (vx, vy, vw, vh)
+        };
+
+        if slot == active_slot {
+            self.render_single_viewport(
+                tm,
+                ui,
+                sub_vp,
+                fh,
+                dt,
+                is_sub_viewport,
+                hide_bottom_meta,
+                true,
+            )?;
+            let sc = self.judge.score();
+            let acc = (self.judge.real_time_accuracy() * 100.0) as f32;
+            let combo = self.judge.combo();
+            let counts = self.judge.counts();
+            Ok((sc, acc, combo, counts))
+        } else if let Some(idx) = self.tournament_extra_views.iter().position(|v| v.slot == slot) {
+            self.swap_slot_view(idx);
+            let res = self.render_single_viewport(
+                tm,
+                ui,
+                sub_vp,
+                fh,
+                dt,
+                is_sub_viewport,
+                hide_bottom_meta,
+                false,
+            );
+            let stats = (
+                self.judge.score(),
+                (self.judge.real_time_accuracy() * 100.0) as f32,
+                self.judge.combo(),
+                self.judge.counts(),
+            );
+            self.swap_slot_view(idx);
+            res?;
+            Ok(stats)
+        } else {
+            self.render_single_viewport(
+                tm,
+                ui,
+                sub_vp,
+                fh,
+                dt,
+                is_sub_viewport,
+                hide_bottom_meta,
+                false,
+            )?;
+            Ok((0, 100.0, 0, [0; 4]))
+        }
+    }
 }
 
 impl Scene for GameScene {
     fn enter(&mut self, tm: &mut TimeManager, target: Option<RenderTarget>) -> Result<()> {
         self.judge
             .set_challenge_mode(self.res.config.judge_mode == crate::config::JudgeMode::Challenge);
-        crate::mirror::clear_tablet_offload_bg();
+        let _ = self.gl;
         crate::mirror::set_in_game_scene(true);
         if crate::mirror::sender_enabled() {
             crate::mirror::notify_tablet_chart_ready();
@@ -985,6 +1573,7 @@ impl Scene for GameScene {
                 self.res.track_length,
                 chart_notes,
             );
+            crate::meta_window::remove_matching_queue_item(self.res.info.id, &self.res.info.name);
             crate::mirror::set_tournament_chart_note_meta(
                 self.judge.result().num_of_notes,
                 self.res.track_length,
@@ -999,6 +1588,7 @@ impl Scene for GameScene {
             );
             self.tournament_rendered_slot = None;
             self.tournament_judge_cursor = 0;
+            self.tournament_extra_views.clear();
             crate::mirror::notify_pc_chart_ready();
         }
         #[cfg(target_arch = "wasm32")]
@@ -1053,7 +1643,7 @@ impl Scene for GameScene {
             .update(&self.chart, &self.res, self.info_offset, tm.real_time() as f32);
 
         self.res.audio.recover_if_needed()?;
-        if matches!(self.state, State::Playing) && !crate::mirror::tablet_audio_offload_active() {
+        if matches!(self.state, State::Playing) && !self.audio_offloaded {
             tm.update(self.music.position());
         }
         if self.mode == GameMode::Exercise && tm.now() > self.exercise_range.end && !tm.paused() {
@@ -1271,7 +1861,7 @@ impl Scene for GameScene {
                                     res_summary.late,
                                 );
                                 crate::weblive::clear_prpr_frame();
-                                crate::smtc::stop();
+                                crate::smtc::pause_at_end(self.res.track_length);
                             }
                             Some(NextScene::Overlay(Box::new(EndingScene::new(
                                 self.res.background.clone(),
@@ -1440,6 +2030,8 @@ impl Scene for GameScene {
                                     let _ = self.music.play();
                                 }
                                 self.pause_rewind = Some(tm.now() - 0.2);
+                                self.tournament_rendered_slot = None;
+                                self.tournament_extra_views.clear();
                             }
                             if (tm.now() - host_t).abs() > 0.015 {
                                 tm.seek_to(host_t);
@@ -1599,14 +2191,16 @@ impl Scene for GameScene {
                                 } => {
                                     if let Some(line) = self.chart.lines.get_mut(line_id as usize) {
                                         if let Some(note) = line.notes.get_mut(note_id as usize) {
-                                            note.hitsound.play(&mut self.res);
-                                            note.judge = crate::judge::JudgeStatus::Hold(
-                                                perfect,
-                                                jt,
-                                                0.0,
-                                                false,
-                                                f64::INFINITY,
-                                            );
+                                            if matches!(note.judge, crate::judge::JudgeStatus::NotJudged) {
+                                                note.hitsound.play(&mut self.res);
+                                                note.judge = crate::judge::JudgeStatus::Hold(
+                                                    perfect,
+                                                    jt,
+                                                    0.0,
+                                                    false,
+                                                    f64::INFINITY,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1620,6 +2214,10 @@ impl Scene for GameScene {
                                     let tj = crate::mirror::MirrorJudgeEvent::to_judgement(kind);
                                     if (line_id as usize) < self.chart.lines.len()
                                         && (note_id as usize) < self.chart.lines[line_id as usize].notes.len()
+                                        && !matches!(
+                                            self.chart.lines[line_id as usize].notes[note_id as usize].judge,
+                                            crate::judge::JudgeStatus::Judged
+                                        )
                                     {
                                         {
                                             let line = &mut self.chart.lines[line_id as usize];
@@ -1762,59 +2360,7 @@ impl Scene for GameScene {
 
                 if self.tournament_rendered_slot != Some(active_slot) {
                     // Instant 1-frame camera switch: silently replay this slot's full timeline up to `unified_t`
-                    self.judge.reset();
-                    self.bad_notes.clear();
-                    for line in &mut self.chart.lines {
-                        for note in &mut line.notes {
-                            note.judge = crate::judge::JudgeStatus::NotJudged;
-                        }
-                    }
-                    for (_, st) in &mut self.judge.notes {
-                        *st = 0;
-                    }
-                    let (new_cursor, hist_events) =
-                        crate::mirror::get_slot_judgements_up_to(active_slot, unified_t);
-                    for jev in &hist_events {
-                        match *jev {
-                            crate::mirror::MirrorJudgeEvent::HoldStart {
-                                time: jt,
-                                line_id,
-                                note_id,
-                                perfect,
-                            } => {
-                                if let Some(line) = self.chart.lines.get_mut(line_id as usize) {
-                                    if let Some(note) = line.notes.get_mut(note_id as usize) {
-                                        let hdiff = (jt - note.time).clamp(-0.5, 0.5);
-                                        self.judge.record_timed_diff(hdiff);
-                                        note.judge = crate::judge::JudgeStatus::Hold(perfect, jt, 0.0, false, f64::INFINITY);
-                                    }
-                                }
-                            }
-                            crate::mirror::MirrorJudgeEvent::Judged {
-                                time: jt,
-                                line_id,
-                                note_id,
-                                kind,
-                                diff,
-                            } => {
-                                let tj = crate::mirror::MirrorJudgeEvent::to_judgement(kind);
-                                if (line_id as usize) < self.chart.lines.len()
-                                    && (note_id as usize) < self.chart.lines[line_id as usize].notes.len()
-                                {
-                                    self.chart.lines[line_id as usize].notes[note_id as usize].judge =
-                                        crate::judge::JudgeStatus::Judged;
-                                    self.judge.commit(jt, tj, line_id, note_id, diff);
-                                }
-                            }
-                        }
-                    }
-                    for (line, (idx, st)) in self.chart.lines.iter().zip(self.judge.notes.iter_mut()) {
-                        while idx.get(*st).is_some_and(|id| {
-                            matches!(line.notes[*id as usize].judge, crate::judge::JudgeStatus::Judged)
-                        }) {
-                            *st += 1;
-                        }
-                    }
+                    let (new_cursor, hist_events) = self.replay_slot_history_silently(active_slot, unified_t);
                     if crate::track_window::is_active() {
                         let track_j = map_track_j(&self.chart, &hist_events);
                         crate::track_window::rebuild_from_judgements(unified_t, self.judge.score(), &track_j);
@@ -1835,112 +2381,7 @@ impl Scene for GameScene {
                     } else {
                         Vec::new()
                     };
-                    for jev in due_events {
-                        match jev {
-                            crate::mirror::MirrorJudgeEvent::HoldStart {
-                                time: jt,
-                                line_id,
-                                note_id,
-                                perfect,
-                            } => {
-                                if let Some(line) = self.chart.lines.get_mut(line_id as usize) {
-                                    if let Some(note) = line.notes.get_mut(note_id as usize) {
-                                        let hdiff = (jt - note.time).clamp(-0.5, 0.5);
-                                        self.judge.record_timed_diff(hdiff);
-                                        note.hitsound.play(&mut self.res);
-                                        note.judge = crate::judge::JudgeStatus::Hold(perfect, jt, 0.0, false, f64::INFINITY);
-                                    }
-                                }
-                            }
-                            crate::mirror::MirrorJudgeEvent::Judged {
-                                time: jt,
-                                line_id,
-                                note_id,
-                                kind,
-                                diff,
-                            } => {
-                                let tj = crate::mirror::MirrorJudgeEvent::to_judgement(kind);
-                                if (line_id as usize) < self.chart.lines.len()
-                                    && (note_id as usize) < self.chart.lines[line_id as usize].notes.len()
-                                {
-                                    {
-                                        let line = &mut self.chart.lines[line_id as usize];
-                                        line.object.set_time(jt);
-                                        let note = &mut line.notes[note_id as usize];
-                                        note.object.set_time(jt);
-                                        note.judge = crate::judge::JudgeStatus::Judged;
-                                    }
-                                    let line = &self.chart.lines[line_id as usize];
-                                    let note = &line.notes[note_id as usize];
-                                    let is_hold = matches!(note.kind, crate::core::NoteKind::Hold { .. });
-                                    let line_tr = line.now_transform(&self.res, &self.chart.lines);
-                                    self.judge.commit(jt, tj, line_id, note_id, diff);
-                                    let play_sfx = match tj {
-                                        crate::judge::Judgement::Perfect => {
-                                            let rot = note.rotation(line);
-                                            let color = note
-                                                .fx_color
-                                                .unwrap_or_else(|| self.res.res_pack.info.fx_perfect());
-                                            let model = line_tr * note.object.now(&self.res);
-                                            self.res.with_model(model, |res| res.emit_at_origin(rot, color));
-                                            !is_hold
-                                        }
-                                        crate::judge::Judgement::Good => {
-                                            let rot = note.rotation(line);
-                                            let color = note
-                                                .fx_color
-                                                .unwrap_or_else(|| self.res.res_pack.info.fx_good());
-                                            let model = line_tr * note.object.now(&self.res);
-                                            self.res.with_model(model, |res| res.emit_at_origin(rot, color));
-                                            !is_hold
-                                        }
-                                        crate::judge::Judgement::Bad => {
-                                            if !is_hold {
-                                                let mut mat = line_tr;
-                                                if !note.above {
-                                                    mat.append_nonuniform_scaling_mut(&Vector::new(1., -1.));
-                                                }
-                                                let incline_sin = line
-                                                    .incline
-                                                    .now_opt()
-                                                    .map(|it| it.to_radians().sin())
-                                                    .unwrap_or_default();
-                                                mat *= note.now_transform(
-                                                    &self.res,
-                                                    &line.ctrl_obj.borrow_mut(),
-                                                    ((note.height - line.height.now() as f64)
-                                                        / self.res.aspect_ratio as f64
-                                                        * note.speed)
-                                                        as f32,
-                                                    incline_sin,
-                                                );
-                                                self.bad_notes.push(BadNote {
-                                                    time: jt,
-                                                    kind: note.kind.clone(),
-                                                    matrix: mat,
-                                                });
-                                            }
-                                            false
-                                        }
-                                        crate::judge::Judgement::Miss => false,
-                                    };
-                                    if play_sfx {
-                                        let hs = self.chart.lines[line_id as usize].notes[note_id as usize]
-                                            .hitsound
-                                            .clone();
-                                        hs.play(&mut self.res);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for (line, (idx, st)) in self.chart.lines.iter().zip(self.judge.notes.iter_mut()) {
-                        while idx.get(*st).is_some_and(|id| {
-                            matches!(line.notes[*id as usize].judge, crate::judge::JudgeStatus::Judged)
-                        }) {
-                            *st += 1;
-                        }
-                    }
+                    self.apply_due_mirror_events(due_events, true);
                     if crate::track_window::is_active() {
                         crate::track_window::push_frame(unified_t, self.judge.score(), &self.touch_points, &track_j);
                         pushed_plt_this_frame = true;
@@ -1977,6 +2418,85 @@ impl Scene for GameScene {
         }
         self.res.judge_line_color.a *= self.res.alpha;
         self.chart.update(&mut self.res);
+
+        // Advance secondary multi-view slots (2P / 4P) at the exact same broadcast delay timestamp `unified_t` without double-playing audio SFX!
+        if crate::mirror::receiver_enabled() && crate::mirror::host_tournament_mode() {
+            if let Some(unified_t) = crate::mirror::tournament_host_clock_sec().flatten() {
+                let unified_res = (unified_t - offset as f64).max(0.0);
+                let active_slot = crate::mirror::get_active_hub_slot();
+                let (_vmode, vslots) = crate::mirror::resolve_tournament_view_slots();
+                let extra_slots: Vec<u8> = vslots.into_iter().filter(|&s| s != active_slot).collect();
+                self.tournament_extra_views.retain(|v| extra_slots.contains(&v.slot));
+                let show_touches = std::env::var("PHIRA_MIRROR_HIDE_TOUCHES").ok().as_deref() != Some("1");
+
+                for eslot in extra_slots {
+                    if let Some(idx) = self.tournament_extra_views.iter().position(|v| v.slot == eslot) {
+                        self.swap_slot_view(idx);
+                        if show_touches {
+                            self.touch_points = crate::mirror::get_slot_touches_at(eslot, unified_res);
+                        } else {
+                            self.touch_points.clear();
+                        }
+                        let cur = self.tournament_extra_views[idx].cursor;
+                        let (new_cursor, due_events) =
+                            crate::mirror::get_slot_judgements_from(eslot, cur, unified_res);
+                        self.tournament_extra_views[idx].cursor = new_cursor;
+                        self.apply_due_mirror_events(due_events, false);
+                        self.update_chart_lines_for_swapped_slot();
+                        self.swap_slot_view(idx);
+                    } else if let Ok(emitter) = crate::core::ParticleEmitter::new(
+                        &self.res.res_pack,
+                        self.res.config.note_scale,
+                        self.res.res_pack.info.hide_particles,
+                    ) {
+                        let note_judges = self
+                            .chart
+                            .lines
+                            .iter()
+                            .map(|l| vec![crate::judge::JudgeStatus::NotJudged; l.notes.len()])
+                            .collect();
+                        let line_caches = self
+                            .chart
+                            .lines
+                            .iter()
+                            .map(|l| {
+                                let mut c = l.cache.clone();
+                                c.reset(&l.notes);
+                                c
+                            })
+                            .collect();
+                        let mut j = Judge::new(&self.chart);
+                        j.set_challenge_mode(
+                            self.res.config.judge_mode == crate::config::JudgeMode::Challenge,
+                        );
+                        self.tournament_extra_views.push(ExtraSlotView {
+                            slot: eslot,
+                            cursor: 0,
+                            note_judges,
+                            line_caches,
+                            judge: j,
+                            emitter,
+                            bad_notes: Vec::new(),
+                            touches: Vec::new(),
+                            chart_target: None,
+                            last_vp: (0, 0, 0, 0),
+                            camera_vp: None,
+                            camera_zoom_y: -self.res.aspect_ratio,
+                            aspect_ratio: self.res.aspect_ratio,
+                        });
+                        let idx = self.tournament_extra_views.len() - 1;
+                        self.swap_slot_view(idx);
+                        if show_touches {
+                            self.touch_points = crate::mirror::get_slot_touches_at(eslot, unified_res);
+                        }
+                        let (new_cursor, _) = self.replay_slot_history_silently(eslot, unified_res);
+                        self.tournament_extra_views[idx].cursor = new_cursor;
+                        self.update_chart_lines_for_swapped_slot();
+                        self.swap_slot_view(idx);
+                    }
+                }
+            }
+        }
         let res = &mut self.res;
         if res.config.interactive && !crate::mirror::tablet_tournament_mode() && is_key_pressed(KeyCode::Space) {
             if tm.paused() {
@@ -2076,347 +2596,501 @@ impl Scene for GameScene {
             self.fps_last_frame_time = current_time;
         }
 
-        let res = &mut self.res;
-        if !crate::rephi::is_offline_rendering() {
-            if let Some(global_rt) = crate::ui::get_global_ui_render_target() {
-                res.camera.render_target = Some(global_rt);
-            }
+        let t_real = tm.real_time();
+        let dt = (t_real - std::mem::replace(&mut self.last_update_time, t_real)) as f32;
+        let full_vp = ui.viewport;
+        let full_top = ui.top;
+
+        if !crate::mirror::receiver_enabled() || !crate::mirror::host_tournament_mode() {
+            return self.render_single_viewport(
+                tm,
+                ui,
+                full_vp,
+                full_vp.3,
+                dt,
+                false,
+                false,
+                true,
+            );
         }
-        let asp = ui.viewport.2 as f32 / ui.viewport.3 as f32;
-        if res.update_size(ui.viewport) || self.mode == GameMode::View {
-            set_camera(&res.camera);
-        }
 
-        // Record tablet's real physical screen resolution so PC renders offload frames at exact 1:1 native size
-        #[cfg(target_env = "ohos")]
-        crate::mirror::set_local_screen_size(ui.viewport.2.max(1) as u32, ui.viewport.3.max(1) as u32);
+        let active_slot = crate::mirror::get_active_hub_slot();
+        let (view_mode, view_slots) = crate::mirror::resolve_tournament_view_slots();
+        let delayed_clients = crate::mirror::list_hub_clients_delayed();
+        let match_sum = crate::tournament::get_match_summary();
 
-        // PC-side hit-independent lookahead offload (`t + 250ms`) at tablet's EXACT native resolution:
-        // Pre-renders background + videos + zero-note decorative lines (keeping note/line shaders on tablet).
-        #[cfg(not(any(target_os = "android", target_env = "ohos", target_arch = "wasm32")))]
-        if crate::mirror::receiver_enabled()
-            && crate::mirror::host_shader_offload_enabled()
-            && !crate::rephi::is_offline_rendering()
-            && matches!(self.state, State::Playing)
-            && !tm.paused()
-            && (tm.real_time() - self.last_offload_send_t) >= 0.0165
-        {
-            let (ow, oh) = crate::mirror::get_peer_screen_size();
-            self.last_offload_send_t = tm.real_time();
-            if self.offload_target.as_ref().map(|t| t.dim()) != Some((ow, oh)) {
-                self.offload_target = Some(crate::core::MSRenderTarget::new((ow, oh), 1));
-            }
-            let orig_time = res.time;
-            let orig_target = res.chart_target.take();
-            let orig_vp = res.camera.viewport;
-            let orig_aspect = res.aspect_ratio;
-            let pts = orig_time + 0.25;
-
-            // Compute exact tablet chart aspect & viewport matching Resource::update_size on tablet
-            let screen_asp = ow as f32 / oh as f32;
-            let cfg_asp = res.config.aspect_ratio.unwrap_or(res.info.aspect_ratio);
-            let chart_asp = if res.info.force_aspect_ratio {
-                cfg_asp
+        let slot_meta = |slot: u8| -> (char, String, u8, u64) {
+            let seat = (b'A' + (slot % 26)) as char;
+            if let Some(c) = delayed_clients.iter().find(|c| c.slot == slot) {
+                (seat, c.display_label(), c.team, c.total_score)
             } else {
-                cfg_asp.min(screen_asp)
-            };
-            let chart_vp = if screen_asp > chart_asp {
-                let vw = (oh as f32 * chart_asp).round() as i32;
-                let vx = (ow as i32 - vw) / 2;
-                (vx, 0, vw, oh as i32)
-            } else {
-                let vh = (ow as f32 / chart_asp).round() as i32;
-                let vy = (oh as i32 - vh) / 2;
-                (0, vy, ow as i32, vh)
-            };
-
-            res.time = pts;
-            res.aspect_ratio = chart_asp;
-            res.chart_target = self.offload_target.take();
-            res.camera.viewport = Some(chart_vp);
-
-            self.chart.update(res);
-
-            let out_rt = res.chart_target.as_ref().map(|t| t.output());
-            push_camera_state();
-            set_camera(&Camera2D {
-                zoom: vec2(1., -screen_asp),
-                viewport: Some((0, 0, ow as i32, oh as i32)),
-                render_target: out_rt,
-                ..Default::default()
-            });
-            clear_background(BLACK);
-            let top_bg = 1. / screen_asp;
-            crate::ext::draw_image(*res.background, Rect::new(-1., -top_bg, 2., top_bg * 2.), ScaleType::CropCenter);
-            draw_rectangle(-1., -top_bg, 2., top_bg * 2., Color::new(0., 0., 0., 0.3));
-            pop_camera_state();
-
-            push_camera_state();
-            set_camera(&Camera2D {
-                zoom: vec2(1., -chart_asp),
-                viewport: Some(chart_vp),
-                render_target: out_rt,
-                ..Default::default()
-            });
-            let h = 1. / chart_asp;
-            draw_rectangle(-1., -h, 2., h * 2., Color::new(0., 0., 0., res.alpha * res.info.background_dim));
-            self.chart.render_bg_only(ui, res);
-            self.gl.flush();
-            pop_camera_state();
-
-            if let Some(target) = res.chart_target.as_ref() {
-                let fbo_id = target.output().render_pass.gl_internal_id(self.gl.quad_context);
-                let mut rgba = vec![0u8; (ow * oh * 4) as usize];
-                unsafe {
-                    use miniquad::gl::*;
-                    glBindFramebuffer(GL_FRAMEBUFFER, fbo_id);
-                    glReadPixels(0, 0, ow as i32, oh as i32, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_mut_ptr() as *mut _);
-                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                }
-                crate::mirror::submit_host_offload_bg_rgba(pts, ow, oh, rgba);
+                (seat, format!("席位 {seat}"), 0, 0)
             }
-
-            self.offload_target = res.chart_target.take();
-            res.chart_target = orig_target;
-            res.camera.viewport = orig_vp;
-            res.aspect_ratio = orig_aspect;
-            res.time = orig_time;
-            self.chart.update(res);
-        }
-
-        // Tablet-side presentation of PC pre-rendered hit-independent layer
-        let tablet_offload = crate::mirror::tablet_shader_offload_active();
-        if tablet_offload {
-            if let Some((w, h, rgba)) = crate::mirror::take_tablet_offload_bg_for_time(res.time) {
-                match &mut self.offload_bg_tex {
-                    Some((tw, th, tex)) if *tw == w && *th == h => {
-                        tex.update(&Image {
-                            bytes: rgba,
-                            width: w as u16,
-                            height: h as u16,
-                        });
-                    }
-                    slot => {
-                        let tex = Texture2D::from_rgba8(w as u16, h as u16, &rgba);
-                        tex.set_filter(FilterMode::Linear);
-                        *slot = Some((w, h, tex));
-                    }
-                }
-            }
-        }
-
-        let msaa = res.config.sample_count > 1;
-        let has_active_effect = !res.no_effect
-            && (self.chart.extra.effects.iter().any(|e| e.is_active())
-                || self.effects.iter().any(|e| e.is_active()));
-        let use_target = res.chart_target.is_some() && (msaa || has_active_effect);
-
-        let chart_onto = if use_target {
-            res.chart_target
-                .as_ref()
-                .map(|it| if msaa { it.input() } else { it.output() })
-                .or(res.camera.render_target)
-        } else {
-            res.camera.render_target
         };
-        let has_offload_bg = tablet_offload && self.offload_bg_tex.is_some();
+        let team_accent = |team: u8, fallback_idx: usize| -> Color {
+            match team {
+                1 => Color::from_rgba(255, 92, 114, 245),
+                2 => Color::from_rgba(78, 186, 255, 245),
+                _ => match fallback_idx % 4 {
+                    0 => Color::from_rgba(78, 214, 255, 245),
+                    1 => Color::from_rgba(255, 198, 88, 245),
+                    2 => Color::from_rgba(98, 238, 168, 245),
+                    _ => Color::from_rgba(198, 146, 255, 245),
+                },
+            }
+        };
+
+        if matches!(view_mode, crate::tournament::TournamentViewMode::Single) || view_slots.len() < 2 {
+            let full_rect = Rect::new(-1.0, -full_top, 2.0, full_top * 2.0);
+            self.render_slot_into_rect(
+                tm,
+                ui,
+                active_slot,
+                active_slot,
+                full_rect,
+                full_vp,
+                full_top,
+                dt,
+                false,
+                false,
+            )?;
+            // Draw compact player seat/name badge at top-left (replaces disabled pause icon in tournament broadcast)
+            self.gl.quad_gl.viewport(None);
+            set_camera(&ui.camera());
+            let (seat, pname, team, _) = slot_meta(active_slot);
+            let acc_col = team_accent(team, 0);
+            let label = format!("{seat}  ·  {pname}");
+            let tw = ui
+                .text(&label)
+                .size(0.40)
+                .measure_using(&crate::core::BOLD_FONT)
+                .w;
+            let pw = (tw + 0.085).clamp(0.22, 0.72);
+            let ph = 0.072;
+            let px = -0.968;
+            let py = -full_top + 0.036;
+            ui.fill_rect(Rect::new(px, py, pw, ph), Color::from_rgba(8, 13, 22, 204));
+            ui.fill_rect(Rect::new(px, py, 0.008, ph), acc_col);
+            ui.fill_rect(
+                Rect::new(px, py + ph - 0.003, pw, 0.003),
+                Color::from_rgba(255, 255, 255, 32),
+            );
+            ui.text(label)
+                .pos(px + 0.026, py + ph * 0.5)
+                .anchor(0.0, 0.5)
+                .no_baseline()
+                .max_width(pw - 0.036)
+                .size(0.40)
+                .color(Color::from_rgba(244, 248, 255, 250))
+                .draw_using(&crate::core::BOLD_FONT);
+            return Ok(());
+        }
+
+        // ==================== MULTI-VIEW (2P DUAL & 4P QUAD) WITHIN SINGLE SPOUT2 ====================
+        let target_rt = if !crate::rephi::is_offline_rendering() {
+            crate::ui::get_global_ui_render_target().or(self.res.camera.render_target)
+        } else {
+            self.res.camera.render_target
+        };
+        let full_asp = full_vp.2 as f32 / full_vp.3.max(1) as f32;
         push_camera_state();
+        self.gl.quad_gl.scissor(None);
         set_camera(&Camera2D {
-            zoom: vec2(1., -asp),
-            viewport: if use_target { None } else { Some(ui.viewport) },
-            render_target: chart_onto,
+            zoom: vec2(1.0, -full_asp),
+            viewport: Some(full_vp),
+            render_target: target_rt,
             ..Default::default()
         });
-        clear_background(BLACK);
-        if let Some((_, _, tex)) = self.offload_bg_tex.filter(|_| tablet_offload) {
-            let top_bg = 1. / asp;
-            crate::ext::draw_image(tex, Rect::new(-1., -top_bg, 2., top_bg * 2.), ScaleType::Fit);
-        } else {
-            draw_background(*res.background);
-        }
+        clear_background(Color::from_rgba(6, 10, 18, 255));
+        draw_background(*self.res.background);
+        draw_rectangle(
+            -1.0,
+            -full_top,
+            2.0,
+            full_top * 2.0,
+            Color::from_rgba(6, 10, 18, 208),
+        );
         pop_camera_state();
 
-        let chart_target_vp = if use_target {
-            let vp = res.camera.viewport.unwrap();
-            let (fw, fh) = res.chart_target.as_ref().unwrap().dim();
-            let sx = fw as f32 / ui.viewport.2.max(1) as f32;
-            let sy = fh as f32 / ui.viewport.3.max(1) as f32;
-            Some((
-                ((vp.0 - ui.viewport.0) as f32 * sx).round() as i32,
-                ((vp.1 - ui.viewport.1) as f32 * sy).round() as i32,
-                (vp.2 as f32 * sx).round() as i32,
-                (vp.3 as f32 * sy).round() as i32,
-            ))
-        } else {
-            res.camera.viewport
-        };
-        self.gl.quad_gl.render_pass(chart_onto.map(|it| it.render_pass));
-        self.gl.quad_gl.viewport(chart_target_vp);
+        match view_mode {
+            crate::tournament::TournamentViewMode::Dual => {
+                let slot_l = view_slots[0];
+                let slot_r = view_slots[1];
+                let sub_w = 0.948f32;
+                let sub_h = (sub_w * (full_vp.3 as f32 / full_vp.2.max(1) as f32)).min(full_top * 1.02);
+                let vp_y = -0.506f32;
+                let rect_l = Rect::new(-0.968, vp_y, sub_w, sub_h);
+                let rect_r = Rect::new(0.020, vp_y, sub_w, sub_h);
 
-        let h = 1. / res.aspect_ratio;
-        if !has_offload_bg {
-            draw_rectangle(-1., -h, 2., h * 2., Color::new(0., 0., 0., res.alpha * res.info.background_dim));
-        }
+                let stats_l = self.render_slot_into_rect(
+                    tm,
+                    ui,
+                    slot_l,
+                    active_slot,
+                    rect_l,
+                    full_vp,
+                    full_top,
+                    dt,
+                    true,
+                    true,
+                )?;
+                let stats_r = self.render_slot_into_rect(
+                    tm,
+                    ui,
+                    slot_r,
+                    active_slot,
+                    rect_r,
+                    full_vp,
+                    full_top,
+                    dt,
+                    true,
+                    true,
+                )?;
 
-        if tablet_offload {
-            self.chart.render_interactive_only(ui, res);
-        } else {
-            self.chart.render(ui, res);
-        }
-
-        if crate::weblive::has_clients() {
-            let mut wl_lines = Vec::with_capacity(self.chart.lines.len().min(64));
-            let mut wl_notes = Vec::with_capacity(128);
-            let flip_x = if res.config.flip_x() { -1.0f32 } else { 1.0f32 };
-            for line in &self.chart.lines {
-                let pos = line.fetch_pos(res, &self.chart.lines);
-                let rot_rad = line.fetch_rot(&self.chart.lines).to_radians();
-                let alpha = line.object.alpha.now_opt().unwrap_or(1.0).clamp(0.0, 1.0);
-                let col = line.color.now_opt().unwrap_or(res.judge_line_color);
-                if alpha > 0.01 {
-                    wl_lines.push(crate::weblive::WebJudgeLine {
-                        x: pos.x * flip_x,
-                        y: pos.y,
-                        rot: rot_rad * flip_x,
-                        alpha,
-                        r: (col.r * 255.0).clamp(0.0, 255.0) as u8,
-                        g: (col.g * 255.0).clamp(0.0, 255.0) as u8,
-                        b: (col.b * 255.0).clamp(0.0, 255.0) as u8,
-                    });
-                }
-                let line_h = line.height.now() as f64;
-                let cos_r = rot_rad.cos();
-                let sin_r = rot_rad.sin();
-                for note in &line.notes {
-                    if matches!(note.judge, crate::judge::JudgeStatus::Judged) {
-                        continue;
-                    }
-                    if note.fake && note.time <= res.time {
-                        continue;
-                    }
-                    let dy = (note.height - line_h) as f32 * note.speed as f32;
-                    let (kind_u8, hold_len) = match note.kind {
-                        crate::core::NoteKind::Click => (0u8, 0.0f32),
-                        crate::core::NoteKind::Hold { end_height, end_time } => {
-                            if end_time <= res.time {
-                                continue;
-                            }
-                            let eff_h = line_h.max(note.height);
-                            (1u8, ((end_height - eff_h).max(0.0) as f32) * note.speed as f32)
-                        }
-                        crate::core::NoteKind::Drag => (2u8, 0.0f32),
-                        crate::core::NoteKind::Flick => (3u8, 0.0f32),
-                    };
-                    if dy < -0.05 && hold_len <= 0.001 {
-                        continue;
-                    }
-                    if dy > 2.4 {
-                        continue;
-                    }
-                    let lx = note.object.translation.0.now();
-                    let ly = dy.max(0.0) * if note.above { 1.0 } else { -1.0 };
-                    let wx = (pos.x + lx * cos_r - ly * sin_r) * flip_x;
-                    let wy = pos.y + lx * sin_r + ly * cos_r;
-                    let n_alpha = note.object.alpha.now_opt().unwrap_or(1.0).clamp(0.0, 1.0);
-                    wl_notes.push(crate::weblive::WebNote {
-                        x: wx,
-                        y: wy,
-                        rot: (rot_rad + if note.above { 0.0 } else { std::f32::consts::PI }) * flip_x,
-                        kind: kind_u8,
-                        multi: note.multiple_hint,
-                        hold_len,
-                        alpha: n_alpha,
-                    });
-                    if wl_notes.len() >= 240 {
-                        break;
-                    }
-                }
-            }
-            crate::weblive::push_prpr_frame(crate::weblive::WebPrprFrame {
-                aspect: res.aspect_ratio,
-                bg_dim: res.alpha * res.info.background_dim,
-                combo: self.judge.combo(),
-                score: self.judge.score(),
-                lines: wl_lines,
-                notes: wl_notes,
-                fx: Vec::new(),
-            });
-        }
-
-        self.gl.quad_gl.render_pass(if use_target {
-            res.chart_target
-                .as_ref()
-                .map(|it| it.output().render_pass)
-                .or_else(|| res.camera.render_pass())
-        } else {
-            res.camera.render_pass()
-        });
-
-        self.bad_notes.retain(|dummy| dummy.render(res));
-        let t = tm.real_time();
-        let dt = (t - std::mem::replace(&mut self.last_update_time, t)) as f32;
-        if res.config.particle {
-            res.emitter.draw(dt);
-        }
-        Judge::set_touch_viewport(self.res.camera.viewport);
-        let ui_res = self.ui(ui, tm).and_then(|_| self.overlay_ui(ui, tm));
-        Judge::set_touch_viewport(None);
-        ui_res?;
-
-        if self.mode == GameMode::TweakOffset {
-            push_camera_state();
-            self.gl.quad_gl.viewport(None);
-            set_camera(&Camera2D {
-                zoom: vec2(1., -screen_aspect()),
-                render_target: if use_target {
-                    self.res.chart_target.as_ref().map(|it| it.output()).or(self.res.camera.render_target)
-                } else {
-                    self.res.camera.render_target
-                },
-                ..Default::default()
-            });
-            Judge::set_touch_viewport(Some(ui.viewport));
-            self.tweak_offset(ui, Self::interactive(&self.res, &self.state));
-            Judge::set_touch_viewport(None);
-            pop_camera_state();
-        }
-
-        if use_target && !self.res.no_effect && !self.effects.is_empty() {
-            push_camera_state();
-            set_camera(&Camera2D {
-                zoom: vec2(1., asp),
-                ..Default::default()
-            });
-            for e in &self.effects {
-                e.render(&mut self.res);
-            }
-            pop_camera_state();
-        }
-        if use_target {
-            // render the texture onto screen
-            if let Some(target) = &self.res.chart_target {
-                self.gl.flush();
-                push_camera_state();
                 self.gl.quad_gl.viewport(None);
-                set_camera(&Camera2D {
-                    zoom: vec2(1., asp),
-                    render_target: self.res.camera.render_target,
-                    viewport: Some(ui.viewport),
-                    ..Default::default()
-                });
-                draw_texture_ex(
-                    target.output().texture,
-                    -1.,
-                    -ui.top,
-                    WHITE,
-                    DrawTextureParams {
-                        dest_size: Some(vec2(2., ui.top * 2.)),
-                        ..Default::default()
-                    },
+                self.gl.quad_gl.scissor(None);
+                set_camera(&ui.camera());
+
+                let (seat_l, name_l, team_l, tot_l) = slot_meta(slot_l);
+                let (seat_r, name_r, team_r, tot_r) = slot_meta(slot_r);
+                let col_l = team_accent(if team_l > 0 { team_l } else { 1 }, 0);
+                let col_r = team_accent(if team_r > 0 { team_r } else { 2 }, 1);
+
+                // Frame borders around both 4:3 viewports
+                let draw_vp_frame = |ui: &mut Ui, r: Rect, col: Color, is_primary: bool| {
+                    let b = if is_primary { 0.0055 } else { 0.0035 };
+                    let c = if is_primary {
+                        col
+                    } else {
+                        Color::new(col.r, col.g, col.b, 0.58)
+                    };
+                    ui.fill_rect(Rect::new(r.x - b, r.y - b, r.w + b * 2.0, b), c);
+                    ui.fill_rect(Rect::new(r.x - b, r.bottom(), r.w + b * 2.0, b), c);
+                    ui.fill_rect(Rect::new(r.x - b, r.y, b, r.h), c);
+                    ui.fill_rect(Rect::new(r.right(), r.y, b, r.h), c);
+                };
+                draw_vp_frame(ui, rect_l, col_l, slot_l == active_slot);
+                draw_vp_frame(ui, rect_r, col_r, slot_r == active_slot);
+
+                // Top Battle Scoreboard + Live Tug-of-War Score Lead Bar
+                let hdr_r = Rect::new(-0.968, -full_top + 0.028, 1.936, 0.198);
+                ui.fill_rect(hdr_r, Color::from_rgba(9, 14, 24, 224));
+                ui.fill_rect(Rect::new(hdr_r.x, hdr_r.y, 0.008, hdr_r.h), col_l);
+                ui.fill_rect(Rect::new(hdr_r.right() - 0.008, hdr_r.y, 0.008, hdr_r.h), col_r);
+                ui.fill_rect(
+                    Rect::new(hdr_r.x, hdr_r.bottom() - 0.003, hdr_r.w, 0.003),
+                    Color::from_rgba(255, 255, 255, 26),
                 );
-                pop_camera_state();
+
+                let top_row_y = hdr_r.y + 0.068;
+                let left_title = format!("{seat_l}  ·  {name_l}");
+                ui.text(left_title)
+                    .pos(hdr_r.x + 0.032, top_row_y)
+                    .anchor(0.0, 0.5)
+                    .no_baseline()
+                    .max_width(0.66)
+                    .size(0.50)
+                    .color(WHITE)
+                    .draw_using(&crate::core::BOLD_FONT);
+
+                let right_title = format!("{name_r}  ·  {seat_r}");
+                ui.text(right_title)
+                    .pos(hdr_r.right() - 0.032, top_row_y)
+                    .anchor(1.0, 0.5)
+                    .no_baseline()
+                    .max_width(0.66)
+                    .size(0.50)
+                    .color(WHITE)
+                    .draw_using(&crate::core::BOLD_FONT);
+
+                let center_txt = if match_sum.format.is_bo() {
+                    format!(
+                        "{}   {}  :  {}",
+                        match_sum.format.label(),
+                        match_sum.red_wins,
+                        match_sum.blue_wins
+                    )
+                } else {
+                    "双人同屏对战".to_string()
+                };
+                ui.fill_rect(
+                    Rect::new(-0.23, top_row_y - 0.038, 0.46, 0.076),
+                    Color::from_rgba(16, 24, 40, 235),
+                );
+                ui.text(center_txt)
+                    .pos(0.0, top_row_y)
+                    .anchor(0.5, 0.5)
+                    .no_baseline()
+                    .size(0.46)
+                    .color(Color::from_rgba(245, 214, 118, 252))
+                    .draw_using(&crate::core::BOLD_FONT);
+
+                // Tug-of-war live score lead bar
+                let bar_w = 1.46f32;
+                let bar_h = 0.024f32;
+                let bar_y = hdr_r.bottom() - 0.048;
+                ui.fill_rect(
+                    Rect::new(-bar_w * 0.5, bar_y, bar_w, bar_h),
+                    Color::from_rgba(20, 28, 44, 235),
+                );
+                let diff = stats_l.0 as i64 - stats_r.0 as i64;
+                let norm = (diff as f32 / 25000.0).clamp(-1.0, 1.0);
+                if norm > 0.002 {
+                    let w = (bar_w * 0.5) * norm;
+                    ui.fill_rect(Rect::new(-w, bar_y, w, bar_h), col_l);
+                } else if norm < -0.002 {
+                    let w = (bar_w * 0.5) * (-norm);
+                    ui.fill_rect(Rect::new(0.0, bar_y, w, bar_h), col_r);
+                }
+                ui.fill_rect(
+                    Rect::new(-0.003, bar_y - 0.006, 0.006, bar_h + 0.012),
+                    WHITE,
+                );
+                let diff_txt = if diff > 0 {
+                    format!("← +{:06}", diff)
+                } else if diff < 0 {
+                    format!("+{:06} →", -diff)
+                } else {
+                    "EVEN".to_string()
+                };
+                let diff_col = if diff > 0 {
+                    col_l
+                } else if diff < 0 {
+                    col_r
+                } else {
+                    Color::from_rgba(196, 210, 230, 230)
+                };
+                ui.text(diff_txt)
+                    .pos(hdr_r.right() - 0.032, bar_y + bar_h * 0.5)
+                    .anchor(1.0, 0.5)
+                    .no_baseline()
+                    .size(0.32)
+                    .color(diff_col)
+                    .draw_using(&PGR_FONT);
+
+                // Bottom Dual Live Telemetry Cards
+                let card_y = rect_l.bottom() + 0.026;
+                let card_h = (full_top - 0.030 - card_y).max(0.18);
+                let draw_tele_card = |ui: &mut Ui,
+                                      x: f32,
+                                      w: f32,
+                                      accent: Color,
+                                      seat: char,
+                                      pname: &str,
+                                      total_sc: u64,
+                                      st: (u32, f32, u32, [u32; 4])| {
+                    let cr = Rect::new(x, card_y, w, card_h);
+                    ui.fill_rect(cr, Color::from_rgba(9, 14, 24, 224));
+                    ui.fill_rect(Rect::new(cr.x, cr.y, cr.w, 0.006), accent);
+                    ui.fill_rect(
+                        Rect::new(cr.x, cr.bottom() - 0.003, cr.w, 0.003),
+                        Color::from_rgba(255, 255, 255, 26),
+                    );
+
+                    let pad = 0.034;
+                    let r1_y = cr.y + card_h * 0.28;
+                    ui.text(format!("{:07}", st.0))
+                        .pos(cr.x + pad, r1_y)
+                        .anchor(0.0, 0.5)
+                        .no_baseline()
+                        .size(0.86)
+                        .color(WHITE)
+                        .draw_using(&PGR_FONT);
+
+                    let lamp = if st.3[2] + st.3[3] == 0 {
+                        if st.3[1] == 0 {
+                            ("AP", Color::from_rgba(255, 222, 112, 250))
+                        } else {
+                            ("FC", Color::from_rgba(96, 220, 255, 250))
+                        }
+                    } else {
+                        ("LIVE", Color::from_rgba(164, 180, 204, 215))
+                    };
+                    ui.text(format!("{:.2}%", st.1))
+                        .pos(cr.right() - pad, r1_y - 0.022)
+                        .anchor(1.0, 0.5)
+                        .no_baseline()
+                        .size(0.54)
+                        .color(Color::from_rgba(244, 248, 255, 248))
+                        .draw_using(&PGR_FONT);
+                    ui.text(format!("{}  ·  {} COMBO", lamp.0, st.2))
+                        .pos(cr.right() - pad, r1_y + 0.044)
+                        .anchor(1.0, 0.5)
+                        .no_baseline()
+                        .size(0.32)
+                        .color(lamp.1)
+                        .draw_using(&PGR_FONT);
+
+                    ui.fill_rect(
+                        Rect::new(cr.x + pad, cr.y + card_h * 0.55, cr.w - pad * 2.0, 0.0025),
+                        Color::from_rgba(255, 255, 255, 22),
+                    );
+
+                    let r2_y = cr.y + card_h * 0.77;
+                    let cols = [
+                        ("PERFECT", st.3[0], Color::from_rgba(255, 222, 118, 245)),
+                        ("GOOD", st.3[1], Color::from_rgba(104, 214, 255, 245)),
+                        ("BAD", st.3[2], Color::from_rgba(246, 158, 98, 245)),
+                        ("MISS", st.3[3], Color::from_rgba(255, 108, 124, 245)),
+                    ];
+                    let step = (cr.w - pad * 2.0) / 4.35;
+                    for (ci, (lbl, val, cc)) in cols.iter().enumerate() {
+                        let cx = cr.x + pad + ci as f32 * step;
+                        ui.text(*lbl)
+                            .pos(cx, r2_y - 0.032)
+                            .anchor(0.0, 0.5)
+                            .no_baseline()
+                            .size(0.24)
+                            .color(Color::from_rgba(148, 163, 184, 215))
+                            .draw_using(&PGR_FONT);
+                        ui.text(val.to_string())
+                            .pos(cx, r2_y + 0.022)
+                            .anchor(0.0, 0.5)
+                            .no_baseline()
+                            .size(0.42)
+                            .color(*cc)
+                            .draw_using(&PGR_FONT);
+                    }
+                    ui.text(format!("{seat} · {pname}"))
+                        .pos(cr.right() - pad, r2_y - 0.032)
+                        .anchor(1.0, 0.5)
+                        .no_baseline()
+                        .max_width(0.26)
+                        .size(0.25)
+                        .color(Color::from_rgba(172, 188, 212, 225))
+                        .draw();
+                    ui.text(format!("Σ {:07}", total_sc))
+                        .pos(cr.right() - pad, r2_y + 0.022)
+                        .anchor(1.0, 0.5)
+                        .no_baseline()
+                        .size(0.34)
+                        .color(Color::from_rgba(216, 228, 246, 238))
+                        .draw_using(&PGR_FONT);
+                };
+                draw_tele_card(ui, rect_l.x, rect_l.w, col_l, seat_l, &name_l, tot_l, stats_l);
+                draw_tele_card(ui, rect_r.x, rect_r.w, col_r, seat_r, &name_r, tot_r, stats_r);
             }
+            crate::tournament::TournamentViewMode::Quad => {
+                let qw = 0.954f32;
+                let qh = (qw * (full_vp.3 as f32 / full_vp.2.max(1) as f32)).min(full_top - 0.028);
+                let gx0 = -0.967f32;
+                let gx1 = 0.013f32;
+                let gy0 = -full_top + 0.018;
+                let gy1 = gy0 + qh + 0.022;
+                let quads = [
+                    Rect::new(gx0, gy0, qw, qh),
+                    Rect::new(gx1, gy0, qw, qh),
+                    Rect::new(gx0, gy1, qw, qh),
+                    Rect::new(gx1, gy1, qw, qh),
+                ];
+
+                let mut quad_stats: Vec<(u8, Rect, (u32, f32, u32, [u32; 4]))> = Vec::new();
+                for (qi, &slot) in view_slots.iter().take(4).enumerate() {
+                    let st = self.render_slot_into_rect(
+                        tm,
+                        ui,
+                        slot,
+                        active_slot,
+                        quads[qi],
+                        full_vp,
+                        full_top,
+                        dt,
+                        true,
+                        true,
+                    )?;
+                    quad_stats.push((slot, quads[qi], st));
+                }
+
+                self.gl.quad_gl.viewport(None);
+                self.gl.quad_gl.scissor(None);
+                set_camera(&ui.camera());
+
+                for (qi, &(slot, qr, st)) in quad_stats.iter().enumerate() {
+                    let (seat, pname, team, _) = slot_meta(slot);
+                    let col = team_accent(team, qi);
+                    let is_pri = slot == active_slot;
+                    let b = if is_pri { 0.005 } else { 0.003 };
+                    let bc = if is_pri {
+                        col
+                    } else {
+                        Color::new(col.r, col.g, col.b, 0.55)
+                    };
+                    ui.fill_rect(Rect::new(qr.x - b, qr.y - b, qr.w + b * 2.0, b), bc);
+                    ui.fill_rect(Rect::new(qr.x - b, qr.bottom(), qr.w + b * 2.0, b), bc);
+                    ui.fill_rect(Rect::new(qr.x - b, qr.y, b, qr.h), bc);
+                    ui.fill_rect(Rect::new(qr.right(), qr.y, b, qr.h), bc);
+
+                    // Top-left corner nameplate pill inside quadrant
+                    let badge = format!("{seat} · {pname}   {:.2}%", st.1);
+                    let tw = ui
+                        .text(&badge)
+                        .size(0.31)
+                        .measure_using(&crate::core::BOLD_FONT)
+                        .w;
+                    let pw = (tw + 0.056).clamp(0.20, qr.w * 0.62);
+                    let ph = 0.056;
+                    let px = qr.x + 0.016;
+                    let py = qr.y + 0.016;
+                    ui.fill_rect(Rect::new(px, py, pw, ph), Color::from_rgba(8, 13, 22, 212));
+                    ui.fill_rect(Rect::new(px, py, 0.007, ph), col);
+                    ui.text(badge)
+                        .pos(px + 0.020, py + ph * 0.5)
+                        .anchor(0.0, 0.5)
+                        .no_baseline()
+                        .max_width(pw - 0.028)
+                        .size(0.31)
+                        .color(WHITE)
+                        .draw_using(&crate::core::BOLD_FONT);
+                }
+
+                // When fewer than 4 devices are in Quad view (e.g. 2 or 3 players), render clean live standings card in remaining quadrants
+                for empty_q in quads.iter().skip(quad_stats.len()) {
+                    ui.fill_rect(*empty_q, Color::from_rgba(9, 14, 24, 220));
+                    ui.fill_rect(
+                        Rect::new(empty_q.x, empty_q.y, empty_q.w, 0.005),
+                        Color::from_rgba(78, 214, 255, 165),
+                    );
+                    ui.text(&self.res.info.name)
+                        .pos(empty_q.x + 0.04, empty_q.y + 0.08)
+                        .anchor(0.0, 0.5)
+                        .no_baseline()
+                        .max_width(empty_q.w - 0.08)
+                        .size(0.52)
+                        .color(WHITE)
+                        .draw_using(&crate::core::BOLD_FONT);
+                    ui.text(&self.res.info.level)
+                        .pos(empty_q.x + 0.04, empty_q.y + 0.15)
+                        .anchor(0.0, 0.5)
+                        .no_baseline()
+                        .size(0.36)
+                        .color(Color::from_rgba(132, 214, 255, 235))
+                        .draw();
+                    let mut ranked = quad_stats.clone();
+                    ranked.sort_by(|a, b| b.2 .0.cmp(&a.2 .0));
+                    for (ri, &(rslot, _, rst)) in ranked.iter().enumerate() {
+                        let (rseat, rname, _, _) = slot_meta(rslot);
+                        let ry = empty_q.y + 0.27 + ri as f32 * 0.11;
+                        ui.text(format!("#{}  {} · {}", ri + 1, rseat, rname))
+                            .pos(empty_q.x + 0.04, ry)
+                            .anchor(0.0, 0.5)
+                            .no_baseline()
+                            .max_width(empty_q.w * 0.58)
+                            .size(0.36)
+                            .color(Color::from_rgba(228, 238, 252, 245))
+                            .draw_using(&crate::core::BOLD_FONT);
+                        ui.text(format!("{:07}", rst.0))
+                            .pos(empty_q.right() - 0.04, ry)
+                            .anchor(1.0, 0.5)
+                            .no_baseline()
+                            .size(0.40)
+                            .color(WHITE)
+                            .draw_using(&PGR_FONT);
+                    }
+                }
+            }
+            crate::tournament::TournamentViewMode::Single => {}
         }
+
         Ok(())
     }
 

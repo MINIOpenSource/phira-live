@@ -7,18 +7,115 @@
 //!   * Tournament Mode: Adaptive Live Players (`A..N`) / Cumulative Standings (`# | <> | SC`) / Adaptive Feed
 
 use once_cell::sync::OnceCell;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-const PLM_W: i32 = 724;
+const PLM_W: i32 = 768;
 const PLM_H: i32 = 1760;
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn default_guard_captain() -> u8 {
+    3
+}
+
+/// Structured live-room event payload for external integrations (`POST /api/live/event`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveEvent {
+    #[serde(alias = "chat")]
+    Danmaku {
+        user: String,
+        text: String,
+        /// 0 = normal, 1 = 总督, 2 = 提督, 3 = 舰长
+        #[serde(default)]
+        guard_level: u8,
+        #[serde(default)]
+        medal_name: Option<String>,
+        #[serde(default)]
+        medal_level: u8,
+    },
+    #[serde(alias = "sc", alias = "superchat")]
+    SuperChat {
+        user: String,
+        text: String,
+        price: f32,
+        #[serde(default)]
+        guard_level: u8,
+        #[serde(default)]
+        medal_name: Option<String>,
+        #[serde(default)]
+        medal_level: u8,
+    },
+    Gift {
+        user: String,
+        gift_name: String,
+        #[serde(default = "default_one_u32")]
+        count: u32,
+        #[serde(default)]
+        price: Option<f32>,
+    },
+    #[serde(alias = "captain")]
+    Guard {
+        user: String,
+        /// 1 = 总督, 2 = 提督, 3 = 舰长
+        #[serde(default = "default_guard_captain")]
+        level: u8,
+        #[serde(default = "default_one_u32")]
+        count: u32,
+    },
+    Enter {
+        user: String,
+        #[serde(default)]
+        guard_level: u8,
+    },
+    Like {
+        user: String,
+        #[serde(default = "default_one_u32")]
+        count: u32,
+    },
+    Follow {
+        user: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct DanmakuEntry {
+    pub user: String,
+    pub text: String,
+    pub guard_level: u8,
+    pub medal_name: Option<String>,
+    pub medal_level: u8,
+    pub sc_price: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    Gift,
+    Guard(u8),
+    Enter,
+    Like,
+    Follow,
+    System,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivityEntry {
+    pub user: String,
+    pub kind: ActivityKind,
+    pub detail: String,
+    pub highlight: Option<String>,
+}
 
 #[derive(Default)]
 struct MetaFeedState {
     queue: Vec<(String, String)>, // (tag e.g. "#12345", title)
-    danmaku: VecDeque<(String, String)>,
-    events: VecDeque<String>,
+    danmaku: VecDeque<DanmakuEntry>,
+    events: VecDeque<ActivityEntry>,
 }
 
 static META_STATE: OnceCell<Mutex<MetaFeedState>> = OnceCell::new();
@@ -118,19 +215,279 @@ pub fn clear_queue() {
     }
 }
 
-pub fn push_danmaku(user: String, text: String) {
+/// Parses `@PLR` song request syntax from danmaku/SC text:
+/// - `@PLR12345` -> `("#12345", "")`
+/// - `@PLR这是标题` -> `("", "这是标题")`
+/// - `@PLR12345+这是标题` -> `("#12345", "这是标题")`
+pub fn parse_plr_request(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    let mut rest_opt: Option<&str> = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '@' || ch == '＠' {
+            let after_at = &trimmed[idx + ch.len_utf8()..];
+            if after_at.len() >= 3
+                && after_at.is_char_boundary(3)
+                && after_at[..3].eq_ignore_ascii_case("plr")
+            {
+                let candidate = after_at[3..].trim();
+                if !candidate.is_empty() {
+                    rest_opt = Some(candidate);
+                    break;
+                }
+            }
+        }
+    }
+    let rest = rest_opt?;
+    if let Some((left, right)) = rest.split_once('+') {
+        let l = left.trim();
+        let r = right.trim();
+        if !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()) && !r.is_empty() {
+            return Some((format!("#{l}"), r.to_string()));
+        }
+        return Some((String::new(), rest.to_string()));
+    }
+    if rest.chars().all(|c| c.is_ascii_digit()) {
+        return Some((format!("#{rest}"), String::new()));
+    }
+    Some((String::new(), rest.to_string()))
+}
+
+fn guard_level_name(level: u8) -> &'static str {
+    match level {
+        1 => "总督",
+        2 => "提督",
+        3 => "舰长",
+        _ => "舰队",
+    }
+}
+
+/// Automatically removes the first queue entry matching the currently playing chart
+/// (by exact chart ID first, then case-insensitive title match).
+pub fn remove_matching_queue_item(chart_id: Option<i32>, chart_name: &str) -> bool {
+    let norm_name = chart_name.trim().to_ascii_lowercase();
+    let id_str = chart_id.map(|id| id.to_string());
     if let Ok(mut g) = state().lock() {
-        g.danmaku.push_back((user, text));
-        while g.danmaku.len() > 64 {
-            g.danmaku.pop_front();
+        let pos = if let Some(ref cid) = id_str {
+            g.queue.iter().position(|(tag, _)| {
+                let clean_tag = tag.trim().trim_start_matches('#');
+                !clean_tag.is_empty() && clean_tag == cid
+            })
+        } else {
+            None
+        }
+        .or_else(|| {
+            if norm_name.is_empty() {
+                return None;
+            }
+            g.queue.iter().position(|(_, title)| {
+                let qt = title.trim().to_ascii_lowercase();
+                if qt.is_empty() {
+                    return false;
+                }
+                qt == norm_name
+                    || (qt.chars().count() >= 2 && (norm_name.contains(&qt) || qt.contains(&norm_name)))
+            })
+        });
+        if let Some(idx) = pos {
+            g.queue.remove(idx);
+            FEED_REVISION.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+/// Ingests a structured `LiveEvent` into PLM's danmaku/activity feeds and automatically
+/// enqueues `@PLR...` requests found in Danmaku / SuperChat messages.
+/// Returns `true` if a song request was added to the queue.
+pub fn ingest_live_event(ev: LiveEvent) -> bool {
+    let mut queued = false;
+    let mut queued_label: Option<String> = None;
+
+    if let Ok(mut g) = state().lock() {
+        match ev {
+            LiveEvent::Danmaku {
+                user,
+                text,
+                guard_level,
+                medal_name,
+                medal_level,
+            } => {
+                if let Some((tag, title)) = parse_plr_request(&text) {
+                    let exists = g.queue.iter().any(|(t, n)| {
+                        (!tag.is_empty() && t == &tag)
+                            || (!title.is_empty() && n.eq_ignore_ascii_case(&title))
+                    });
+                    if !exists {
+                        queued_label = Some(if title.is_empty() {
+                            tag.clone()
+                        } else if tag.is_empty() {
+                            title.clone()
+                        } else {
+                            format!("{tag} {title}")
+                        });
+                        g.queue.push((tag, title));
+                        queued = true;
+                    }
+                }
+                g.danmaku.push_back(DanmakuEntry {
+                    user,
+                    text,
+                    guard_level,
+                    medal_name: medal_name.filter(|m| !m.trim().is_empty()),
+                    medal_level,
+                    sc_price: None,
+                });
+                while g.danmaku.len() > 64 {
+                    g.danmaku.pop_front();
+                }
+            }
+            LiveEvent::SuperChat {
+                user,
+                text,
+                price,
+                guard_level,
+                medal_name,
+                medal_level,
+            } => {
+                if let Some((tag, title)) = parse_plr_request(&text) {
+                    let exists = g.queue.iter().any(|(t, n)| {
+                        (!tag.is_empty() && t == &tag)
+                            || (!title.is_empty() && n.eq_ignore_ascii_case(&title))
+                    });
+                    if !exists {
+                        queued_label = Some(if title.is_empty() {
+                            tag.clone()
+                        } else if tag.is_empty() {
+                            title.clone()
+                        } else {
+                            format!("{tag} {title}")
+                        });
+                        g.queue.push((tag, title));
+                        queued = true;
+                    }
+                }
+                g.danmaku.push_back(DanmakuEntry {
+                    user,
+                    text,
+                    guard_level,
+                    medal_name: medal_name.filter(|m| !m.trim().is_empty()),
+                    medal_level,
+                    sc_price: Some(price.max(1.0)),
+                });
+                while g.danmaku.len() > 64 {
+                    g.danmaku.pop_front();
+                }
+            }
+            LiveEvent::Gift {
+                user,
+                gift_name,
+                count,
+                price,
+            } => {
+                let cnt = count.max(1);
+                let detail = format!("送出 {gift_name} ×{cnt}");
+                let highlight = price
+                    .filter(|&p| p >= 1.0)
+                    .map(|p| format!("¥{:.0}", p));
+                g.events.push_back(ActivityEntry {
+                    user,
+                    kind: ActivityKind::Gift,
+                    detail,
+                    highlight,
+                });
+                while g.events.len() > 32 {
+                    g.events.pop_front();
+                }
+            }
+            LiveEvent::Guard { user, level, count } => {
+                let lvl_name = guard_level_name(level);
+                let detail = if count > 1 {
+                    format!("开通了 {lvl_name} ×{count}")
+                } else {
+                    format!("开通了 {lvl_name}")
+                };
+                g.events.push_back(ActivityEntry {
+                    user,
+                    kind: ActivityKind::Guard(level),
+                    detail,
+                    highlight: Some(lvl_name.to_string()),
+                });
+                while g.events.len() > 32 {
+                    g.events.pop_front();
+                }
+            }
+            LiveEvent::Enter { user, guard_level } => {
+                let highlight = if guard_level > 0 {
+                    Some(guard_level_name(guard_level).to_string())
+                } else {
+                    None
+                };
+                g.events.push_back(ActivityEntry {
+                    user,
+                    kind: ActivityKind::Enter,
+                    detail: "进入直播间".to_string(),
+                    highlight,
+                });
+                while g.events.len() > 32 {
+                    g.events.pop_front();
+                }
+            }
+            LiveEvent::Like { user, count } => {
+                let detail = if count > 1 {
+                    format!("点赞了直播间 ×{count}")
+                } else {
+                    "点赞了直播间".to_string()
+                };
+                g.events.push_back(ActivityEntry {
+                    user,
+                    kind: ActivityKind::Like,
+                    detail,
+                    highlight: None,
+                });
+                while g.events.len() > 32 {
+                    g.events.pop_front();
+                }
+            }
+            LiveEvent::Follow { user } => {
+                g.events.push_back(ActivityEntry {
+                    user,
+                    kind: ActivityKind::Follow,
+                    detail: "关注了主播".to_string(),
+                    highlight: None,
+                });
+                while g.events.len() > 32 {
+                    g.events.pop_front();
+                }
+            }
         }
         FEED_REVISION.fetch_add(1, Ordering::Relaxed);
     }
+
+    if let Some(label) = queued_label {
+        crate::mirror::push_director_toast(format!("弹幕点歌入队: {label}"), crate::mirror::ToastKind::Ok);
+    }
+    queued
+}
+
+pub fn push_danmaku(user: String, text: String) {
+    let _ = ingest_live_event(LiveEvent::Danmaku {
+        user,
+        text,
+        guard_level: 0,
+        medal_name: None,
+        medal_level: 0,
+    });
 }
 
 pub fn push_event_feed(text: String) {
     if let Ok(mut g) = state().lock() {
-        g.events.push_back(text);
+        g.events.push_back(ActivityEntry {
+            user: String::new(),
+            kind: ActivityKind::System,
+            detail: text,
+            highlight: None,
+        });
         while g.events.len() > 32 {
             g.events.pop_front();
         }
@@ -172,7 +529,7 @@ mod win_impl {
     use crate::companion_ui::{
         aa_circle, aa_poly, blend_rect, blit_bgra_scaled, downsample_2x_bgra, draw_slanted_bar,
         draw_text_center, draw_text_line, draw_text_right, ellipsize_text, is_artwork_active,
-        sample_shared_canvas_bgra, shared_artwork_version, FontRole,
+        measure_text_px, sample_shared_canvas_bgra, shared_artwork_version, FontRole,
     };
     use std::ffi::c_void;
     use std::hash::{Hash, Hasher};
@@ -487,8 +844,19 @@ mod win_impl {
         if t_mode {
             crate::mirror::get_active_hub_slot().hash(&mut h);
             crate::mirror::get_host_tournament_chart_name().hash(&mut h);
+            let msum = crate::tournament::get_match_summary();
+            (msum.format as u8).hash(&mut h);
+            msum.red_wins.hash(&mut h);
+            msum.blue_wins.hash(&mut h);
+            msum.red_name.hash(&mut h);
+            msum.blue_name.hash(&mut h);
+            (msum.view_mode as u8).hash(&mut h);
+            msum.dual_left.hash(&mut h);
+            msum.dual_right.hash(&mut h);
             for c in crate::mirror::list_hub_clients() {
                 c.slot.hash(&mut h);
+                c.online.hash(&mut h);
+                c.team.hash(&mut h);
                 c.peer_ip.hash(&mut h);
                 c.player_name.hash(&mut h);
                 c.chart_ready.hash(&mut h);
@@ -512,6 +880,86 @@ mod win_impl {
             }
         }
         h.finish().max(1)
+    }
+
+    fn sc_tier_accent(price: f32) -> (u8, u8, u8) {
+        if price >= 1000.0 {
+            (218, 54, 86) // Crimson
+        } else if price >= 500.0 {
+            (226, 102, 42) // Orange
+        } else if price >= 100.0 {
+            (224, 162, 38) // Amber / Gold
+        } else if price >= 50.0 {
+            (32, 168, 188) // Cyan / Teal
+        } else {
+            (46, 122, 214) // Royal Blue
+        }
+    }
+
+    fn guard_badge_color(level: u8) -> (u8, u8, u8) {
+        match level {
+            1 => (224, 72, 92),  // 总督 Crimson-Gold
+            2 => (154, 92, 232), // 提督 Violet
+            _ => (46, 152, 228), // 舰长 Cyan-Blue
+        }
+    }
+
+    fn medal_badge_color(level: u8) -> (u8, u8, u8) {
+        if level >= 21 {
+            (196, 134, 42)
+        } else if level >= 11 {
+            (114, 92, 198)
+        } else {
+            (44, 132, 156)
+        }
+    }
+
+    fn user_name_color(guard_level: u8) -> (u8, u8, u8, u8) {
+        match guard_level {
+            1 => (255, 216, 118, 255),
+            2 => (220, 186, 255, 255),
+            3 => (116, 224, 255, 255),
+            _ => (134, 214, 255, 248),
+        }
+    }
+
+    fn activity_accent_color(kind: &ActivityKind) -> (u8, u8, u8, u8) {
+        match kind {
+            ActivityKind::Gift => (255, 226, 138, 250),
+            ActivityKind::Guard(_) => (232, 206, 255, 255),
+            ActivityKind::Follow => (126, 242, 192, 246),
+            ActivityKind::Like => (255, 168, 198, 246),
+            ActivityKind::Enter => (182, 208, 236, 228),
+            ActivityKind::System => (244, 234, 204, 242),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_pill(
+        buf: &mut [u8],
+        w: i32,
+        h: i32,
+        x: f32,
+        cy: f32,
+        font_px: f32,
+        label: &str,
+        bg: (u8, u8, u8, u8),
+        fg: (u8, u8, u8, u8),
+        s: f32,
+    ) -> f32 {
+        let tw = measure_text_px(FontRole::Bold, font_px, label, false);
+        let pad_x = 7.0 * s;
+        let pw = tw + pad_x * 2.0;
+        let ph = font_px + 8.0 * s;
+        let x0 = x.round() as i32;
+        let x1 = (x + pw).round() as i32;
+        let y0 = (cy - ph * 0.5).round() as i32;
+        let y1 = (cy + ph * 0.5).round() as i32;
+        blend_rect(buf, w, h, x0, y0, x1, y1, bg.0, bg.1, bg.2, bg.3);
+        let px1 = (s.round() as i32).max(1);
+        blend_rect(buf, w, h, x0, y0, x1, y0 + px1, 255, 255, 255, 52);
+        draw_text_line(buf, w, h, FontRole::Bold, font_px, x + pad_x, cy, label, fg, false, true);
+        pw
     }
 
     /// Draws a recessed frosted Phigros glass panel (sharp rectangular corners matching PLT).
@@ -636,13 +1084,13 @@ mod win_impl {
 
         let art_ver = shared_artwork_version();
         if surf.bg_ver != art_ver || surf.bg_pixels.len() != (w * h * 4) as usize {
-            // Sample PLM's exact bottom-right slice [2348..3072, 400..2160] from the shared 3072x2160 canvas!
+            // Sample PLM's exact bottom-left slice [0..768, 400..2160] from the shared 3072x2160 canvas!
             let (ver, bg, thumb) = sample_shared_canvas_bgra(
                 w,
                 h,
-                2348.0 / 3072.0,
+                0.0,
                 400.0 / 2160.0,
-                1.0,
+                768.0 / 3072.0,
                 1.0,
             );
             surf.bg_ver = ver;
@@ -659,8 +1107,8 @@ mod win_impl {
         let base_veil_a = if in_game { 96 } else { 146 };
         blend_rect(pixels, w, h, 0, 0, w, h, 8, 12, 20, base_veil_a);
         blend_rect(pixels, w, h, 0, h - px1, w, h, 255, 255, 255, 22);
-        blend_rect(pixels, w, h, 0, 0, px1, h, 255, 255, 255, 26); // Left vertical border separating PL & PLM
-        blend_rect(pixels, w, h, w - px1, 0, w, h, 255, 255, 255, 22);
+        blend_rect(pixels, w, h, 0, 0, px1, h, 255, 255, 255, 22);
+        blend_rect(pixels, w, h, w - px1, 0, w, h, 255, 255, 255, 26); // Right vertical border separating PLM & PL
 
         let (queue_items, danmaku_items, event_items) = if let Ok(g) = state().lock() {
             (
@@ -682,6 +1130,8 @@ mod win_impl {
             // ==================== TOURNAMENT MODE (ADAPTIVE 3-ZONE LAYOUT) ====================
             let clients = crate::mirror::list_hub_clients_delayed();
             let active_slot = crate::mirror::get_active_hub_slot();
+            let (_view_mode, view_slots) = crate::mirror::resolve_tournament_view_slots();
+            let match_sum = crate::tournament::get_match_summary();
             let n = clients.len();
             let n_clamped = n.clamp(1, 12);
 
@@ -702,6 +1152,16 @@ mod win_impl {
 
             // --- Section 1: Live Players (A, B, C, D, E...) ---
             let mut y_1x = 16;
+            let series_tag = if match_sum.format.is_bo() {
+                format!(
+                    "{}  ·  {} : {}",
+                    match_sum.format.label(),
+                    match_sum.red_wins,
+                    match_sum.blue_wins
+                )
+            } else {
+                String::new()
+            };
             draw_section_header(
                 pixels,
                 w,
@@ -712,8 +1172,8 @@ mod win_impl {
                 (66, 205, 255, 245),
                 false,
                 "选手",
-                "",
-                (132, 214, 255, 228),
+                &series_tag,
+                (250, 218, 118, 245),
             );
             y_1x += 62;
 
@@ -739,11 +1199,13 @@ mod win_impl {
             } else {
                 let letter_px = if n_clamped <= 5 { sf(44.0) } else { sf(34.0) };
                 let score_px = if n_clamped <= 5 { sf(38.0) } else { sf(30.0) };
-                let acc_px = if n_clamped <= 5 { sf(29.0) } else { sf(24.0) };
-                let sub_px = sf(20.0);
+                let acc_px = if n_clamped <= 5 { sf(28.0) } else { sf(23.0) };
+                let name_px = if n_clamped <= 5 { sf(23.0) } else { sf(19.0) };
+                let sub_px = if n_clamped <= 5 { sf(18.5) } else { sf(16.0) };
 
                 for client in clients.iter().take(12) {
                     let is_active = client.slot == active_slot;
+                    let is_on_air = is_active || view_slots.contains(&client.slot);
                     let letter = ((b'A' + (client.slot % 26)) as char).to_string();
                     let row_top_1x = y_1x;
                     let row_bot_1x = y_1x + player_row_1x - row_gap_1x;
@@ -751,12 +1213,23 @@ mod win_impl {
                     let cy1 = si(row_bot_1x);
                     let mid_y = (cy0 + cy1) as f32 * 0.5;
 
+                    let bar_col = match client.team {
+                        1 => (255, 92, 114, 250),
+                        2 => (78, 186, 255, 250),
+                        _ => (74, 214, 255, 250),
+                    };
+
                     if is_active {
-                        blend_rect(pixels, w, h, panel_x0, cy0, panel_x1, cy1, 24, 92, 146, 98);
-                        blend_rect(pixels, w, h, panel_x0, cy0, panel_x1, cy0 + px1, 118, 218, 255, 82);
-                        blend_rect(pixels, w, h, panel_x0, cy1 - px1, panel_x1, cy1, 118, 218, 255, 58);
-                        blend_rect(pixels, w, h, panel_x0, cy0, panel_x0 + px1, cy1, 118, 218, 255, 52);
-                        blend_rect(pixels, w, h, panel_x1 - px1, cy0, panel_x1, cy1, 118, 218, 255, 52);
+                        let (br, bg_c, bb) = match client.team {
+                            1 => (128, 32, 48),
+                            2 => (24, 92, 148),
+                            _ => (24, 92, 146),
+                        };
+                        blend_rect(pixels, w, h, panel_x0, cy0, panel_x1, cy1, br, bg_c, bb, 98);
+                        blend_rect(pixels, w, h, panel_x0, cy0, panel_x1, cy0 + px1, bar_col.0, bar_col.1, bar_col.2, 92);
+                        blend_rect(pixels, w, h, panel_x0, cy1 - px1, panel_x1, cy1, bar_col.0, bar_col.1, bar_col.2, 58);
+                        blend_rect(pixels, w, h, panel_x0, cy0, panel_x0 + px1, cy1, bar_col.0, bar_col.1, bar_col.2, 52);
+                        blend_rect(pixels, w, h, panel_x1 - px1, cy0, panel_x1, cy1, bar_col.0, bar_col.1, bar_col.2, 52);
                         draw_slanted_bar(
                             pixels,
                             w,
@@ -766,15 +1239,45 @@ mod win_impl {
                             (cy1 - si(10)) as f32,
                             sf(5.5),
                             sf(7.0),
-                            (74, 214, 255, 250),
+                            bar_col,
+                        );
+                    } else if is_on_air {
+                        blend_rect(pixels, w, h, panel_x0, cy0, panel_x1, cy1, 18, 52, 86, 86);
+                        blend_rect(pixels, w, h, panel_x0, cy0, panel_x1, cy0 + px1, bar_col.0, bar_col.1, bar_col.2, 64);
+                        blend_rect(pixels, w, h, panel_x0, cy1 - px1, panel_x1, cy1, bar_col.0, bar_col.1, bar_col.2, 38);
+                        draw_slanted_bar(
+                            pixels,
+                            w,
+                            h,
+                            (panel_x0 + si(8)) as f32,
+                            (cy0 + si(12)) as f32,
+                            (cy1 - si(12)) as f32,
+                            sf(4.0),
+                            sf(6.0),
+                            (bar_col.0, bar_col.1, bar_col.2, 200),
                         );
                     } else {
                         draw_glass_panel(pixels, w, h, panel_x0, cy0, panel_x1, cy1, 136, px1);
+                        if client.team == 1 || client.team == 2 {
+                            blend_rect(
+                                pixels,
+                                w,
+                                h,
+                                panel_x0,
+                                cy0 + si(8),
+                                panel_x0 + si(4),
+                                cy1 - si(8),
+                                bar_col.0,
+                                bar_col.1,
+                                bar_col.2,
+                                210,
+                            );
+                        }
                     }
 
                     // Seat Letter (A, B, C...)
-                    let letter_col = if is_active {
-                        (112, 226, 255, 255)
+                    let letter_col = if is_on_air {
+                        (bar_col.0, bar_col.1, bar_col.2, 255)
                     } else {
                         (244, 248, 255, 250)
                     };
@@ -784,7 +1287,7 @@ mod win_impl {
                         h,
                         FontRole::Phigros,
                         letter_px,
-                        sf(42.0),
+                        sf(40.0),
                         mid_y,
                         &letter,
                         letter_col,
@@ -792,8 +1295,14 @@ mod win_impl {
                         true,
                     );
 
-                    // Subtle status indicator dot + compact player/combo tag
-                    let (dot_col, badge_str, badge_col) = if client.combo > 1 {
+                    // Player bound name + live status/combo stacked cleanly
+                    let (dot_col, badge_str, badge_col) = if !client.online {
+                        (
+                            (255, 112, 124, 245),
+                            "重连中".to_string(),
+                            (255, 148, 156, 230),
+                        )
+                    } else if client.combo > 1 {
                         (
                             (96, 220, 255, 245),
                             format!("{}x", client.combo),
@@ -808,45 +1317,60 @@ mod win_impl {
                     } else if client.live_score > 0 {
                         (
                             (96, 220, 255, 245),
-                            String::new(),
+                            "演奏中".to_string(),
                             (148, 214, 248, 215),
                         )
                     } else {
-                        let ip_tail = client
-                            .peer_ip
-                            .rsplit('.')
-                            .next()
-                            .map(|oct| format!(".{oct}"))
-                            .unwrap_or_default();
-                        ((245, 206, 98, 215), ip_tail, (140, 156, 180, 195))
+                        ((245, 206, 98, 215), "待命".to_string(), (140, 156, 180, 195))
                     };
+                    let pname = client.display_label();
+                    let safe_pname = ellipsize_text(FontRole::Bold, name_px, &pname, sf(228.0), false);
+                    let top_line_y = mid_y - sf(12.0);
+                    let bot_line_y = mid_y + sf(14.0);
+                    draw_text_line(
+                        pixels,
+                        w,
+                        h,
+                        FontRole::Bold,
+                        name_px,
+                        sf(96.0),
+                        top_line_y,
+                        &safe_pname,
+                        (242, 247, 255, 248),
+                        false,
+                        true,
+                    );
                     aa_circle(
                         pixels,
                         w,
                         h,
                         sf(102.0),
-                        mid_y,
-                        sf(5.0),
+                        bot_line_y,
+                        sf(4.5),
                         dot_col.0,
                         dot_col.1,
                         dot_col.2,
                         dot_col.3,
                     );
-                    if !badge_str.is_empty() {
-                        draw_text_line(
-                            pixels,
-                            w,
-                            h,
-                            FontRole::Phigros,
-                            sub_px,
-                            sf(118.0),
-                            mid_y,
-                            &badge_str,
-                            badge_col,
-                            true,
-                            true,
-                        );
-                    }
+                    let team_prefix = match client.team {
+                        1 => "红 · ",
+                        2 => "蓝 · ",
+                        _ => "",
+                    };
+                    let full_sub = format!("{team_prefix}{badge_str}");
+                    draw_text_line(
+                        pixels,
+                        w,
+                        h,
+                        FontRole::Regular,
+                        sub_px,
+                        sf(115.0),
+                        bot_line_y,
+                        &full_sub,
+                        badge_col,
+                        false,
+                        true,
+                    );
 
                     // Accuracy (e.g. 99.20%) — tabular Phigros numerals
                     let acc_str = format!("{:.2}%", client.live_acc);
@@ -919,11 +1443,11 @@ mod win_impl {
             blend_rect(pixels, w, h, panel_x0, th_y1 - px1, panel_x1, th_y1, 255, 255, 255, 18);
 
             let col_rank_x = sf(44.0);
-            let col_seat_cx = sf(148.0);
+            let col_seat_x = sf(102.0);
             let col_sc_rx = (panel_x1 - si(18)) as f32;
             let hdr_col = (148, 163, 184, 228);
             draw_text_line(pixels, w, h, FontRole::Phigros, sf(22.0), col_rank_x, th_cy, "#", hdr_col, false, true);
-            draw_text_center(pixels, w, h, FontRole::Phigros, sf(22.0), col_seat_cx, th_cy, "<>", hdr_col, false, true);
+            draw_text_line(pixels, w, h, FontRole::Bold, sf(20.0), col_seat_x, th_cy, "选手", hdr_col, false, true);
             draw_text_right(pixels, w, h, FontRole::Phigros, sf(22.0), col_sc_rx, th_cy, "SC", hdr_col, false, true);
             y_1x += 52;
 
@@ -981,14 +1505,17 @@ mod win_impl {
                     };
                     let rank_str = (idx + 1).to_string();
                     let letter = ((b'A' + (client.slot % 26)) as char).to_string();
-                    let seat_col = if client.slot == active_slot {
-                        (112, 226, 255, 255)
-                    } else {
-                        (244, 248, 255, 248)
+                    let seat_col = match client.team {
+                        1 => (255, 118, 134, 255),
+                        2 => (108, 206, 255, 255),
+                        _ if client.slot == active_slot => (112, 226, 255, 255),
+                        _ => (244, 248, 255, 248),
                     };
 
                     draw_text_line(pixels, w, h, FontRole::Phigros, rank_px, col_rank_x, rcy, &rank_str, rank_col, true, true);
-                    draw_text_center(pixels, w, h, FontRole::Phigros, rank_px * 1.05, col_seat_cx, rcy, &letter, seat_col, false, true);
+                    let seat_and_name = format!("{letter} · {}", client.display_label());
+                    let safe_sn = ellipsize_text(FontRole::Bold, rank_px * 0.86, &seat_and_name, sf(254.0), false);
+                    draw_text_line(pixels, w, h, FontRole::Bold, rank_px * 0.86, col_seat_x, rcy, &safe_sn, seat_col, false, true);
 
                     // Optional subtle gap-to-leader badge when trailing
                     if idx > 0 && leader_total > client.total_score && client.total_score > 0 {
@@ -1045,12 +1572,12 @@ mod win_impl {
             let feed_y1 = (h - si(18)).max(feed_y0 + si(56));
             draw_glass_panel(pixels, w, h, panel_x0, feed_y0, panel_x1, feed_y1, 128, px1);
 
-            let mut combined: Vec<(Option<String>, String)> = Vec::new();
-            for (u, t) in &danmaku_items {
-                combined.push((Some(u.clone()), t.clone()));
+            let mut combined: Vec<(Option<DanmakuEntry>, Option<ActivityEntry>)> = Vec::new();
+            for dm in &danmaku_items {
+                combined.push((Some(dm.clone()), None));
             }
             for ev in &event_items {
-                combined.push((None, ev.clone()));
+                combined.push((None, Some(ev.clone())));
             }
 
             if combined.is_empty() {
@@ -1074,52 +1601,36 @@ mod win_impl {
                 let start = combined.len().saturating_sub(max_lines);
                 let mut ly = feed_y0 + si(9) + line_h / 2;
                 let max_w = (panel_x1 - panel_x0 - si(36)) as f32;
-                for (user_opt, msg_txt) in &combined[start..] {
-                    let lx = (panel_x0 + si(18)) as f32;
-                    if let Some(user) = user_opt {
-                        let u_label = format!("{user}  ");
-                        let uw = draw_text_line(
-                            pixels,
-                            w,
-                            h,
-                            FontRole::Bold,
-                            sf(24.5),
-                            lx,
-                            ly as f32,
-                            &u_label,
-                            (132, 212, 255, 245),
-                            false,
-                            true,
-                        );
-                        let safe_msg = ellipsize_text(FontRole::Regular, sf(24.5), msg_txt, (max_w - uw).max(0.0), false);
-                        draw_text_line(
-                            pixels,
-                            w,
-                            h,
-                            FontRole::Regular,
-                            sf(24.5),
-                            lx + uw,
-                            ly as f32,
-                            &safe_msg,
-                            (236, 242, 252, 248),
-                            false,
-                            true,
-                        );
-                    } else {
-                        let safe_ev = ellipsize_text(FontRole::Regular, sf(24.0), msg_txt, max_w, false);
-                        draw_text_line(
-                            pixels,
-                            w,
-                            h,
-                            FontRole::Regular,
-                            sf(24.0),
-                            lx,
-                            ly as f32,
-                            &safe_ev,
-                            (248, 232, 184, 242),
-                            false,
-                            true,
-                        );
+                for (dm_opt, ev_opt) in &combined[start..] {
+                    let mut lx = (panel_x0 + si(18)) as f32;
+                    if let Some(dm) = dm_opt {
+                        if let Some(price) = dm.sc_price {
+                            let (ar, ag, ab) = sc_tier_accent(price);
+                            blend_rect(pixels, w, h, panel_x0 + px1, ly - line_h / 2 + px1, panel_x1 - px1, ly + line_h / 2 - px1, ar, ag, ab, 48);
+                            blend_rect(pixels, w, h, panel_x0 + px1, ly - line_h / 2 + px1, panel_x0 + si(6), ly + line_h / 2 - px1, ar, ag, ab, 240);
+                            let sc_tag = format!("SC ¥{:.0}  ", price);
+                            let sw = draw_text_line(pixels, w, h, FontRole::Phigros, sf(21.0), lx, ly as f32, &sc_tag, (255, 232, 148, 255), true, true);
+                            lx += sw;
+                        } else if dm.guard_level > 0 {
+                            let g_lbl = guard_level_name(dm.guard_level);
+                            let (gr, gg, gb) = guard_badge_color(dm.guard_level);
+                            let pw = draw_inline_pill(pixels, w, h, lx, ly as f32, sf(18.0), g_lbl, (gr, gg, gb, 210), (255, 255, 255, 255), s);
+                            lx += pw + sf(8.0);
+                        }
+                        let u_col = user_name_color(dm.guard_level);
+                        let u_label = format!("{}  ", dm.user);
+                        let uw = draw_text_line(pixels, w, h, FontRole::Bold, sf(24.0), lx, ly as f32, &u_label, u_col, false, true);
+                        let rem = ((panel_x1 - si(18)) as f32 - (lx + uw)).max(0.0);
+                        let safe_msg = ellipsize_text(FontRole::Regular, sf(24.0), &dm.text, rem, false);
+                        draw_text_line(pixels, w, h, FontRole::Regular, sf(24.0), lx + uw, ly as f32, &safe_msg, (238, 244, 252, 248), false, true);
+                    } else if let Some(ev) = ev_opt {
+                        let txt = if ev.user.is_empty() {
+                            ev.detail.clone()
+                        } else {
+                            format!("{} {}", ev.user, ev.detail)
+                        };
+                        let safe_ev = ellipsize_text(FontRole::Regular, sf(23.5), &txt, max_w, false);
+                        draw_text_line(pixels, w, h, FontRole::Regular, sf(23.5), lx, ly as f32, &safe_ev, activity_accent_color(&ev.kind), false, true);
                     }
                     ly += line_h;
                 }
@@ -1355,7 +1866,7 @@ mod win_impl {
                         true,
                     );
                     lx += iw + sf(14.0);
-                    if !tag.is_empty() {
+                    if !tag.is_empty() && !title.is_empty() {
                         let tw = draw_text_line(
                             pixels,
                             w,
@@ -1371,12 +1882,14 @@ mod win_impl {
                         );
                         lx += tw + sf(12.0);
                     }
-                    let safe_t = ellipsize_text(FontRole::Regular, sf(26.0), title, (right_x - lx).max(0.0), false);
+                    let display_title = if title.is_empty() { tag.as_str() } else { title.as_str() };
+                    let title_role = if title.is_empty() { FontRole::Phigros } else { FontRole::Regular };
+                    let safe_t = ellipsize_text(title_role, sf(26.0), display_title, (right_x - lx).max(0.0), false);
                     draw_text_line(
                         pixels,
                         w,
                         h,
-                        FontRole::Regular,
+                        title_role,
                         sf(26.0),
                         lx,
                         ry as f32,
@@ -1425,57 +1938,121 @@ mod win_impl {
                     true,
                 );
             } else {
-                let line_h = si(56);
-                let max_dm = ((dm_y1 - dm_y0 - si(18)) / line_h).max(1) as usize;
-                let start = danmaku_items.len().saturating_sub(max_dm);
-                let mut dy = dm_y0 + si(9) + line_h / 2;
-                let max_w = (panel_x1 - panel_x0 - si(36)) as f32;
-                for (i, (user, text)) in danmaku_items[start..].iter().enumerate() {
-                    if i % 2 == 1 {
-                        blend_rect(
+                // Bottom-up variable-height layout so SuperChat cards & rich guard/fan danmaku stack cleanly.
+                let pad_top = dm_y0 + si(10);
+                let mut cur_bottom = dm_y1 - si(10);
+                let mut visible: Vec<(&DanmakuEntry, i32, i32)> = Vec::new();
+                for dm in danmaku_items.iter().rev() {
+                    let row_h = if dm.sc_price.is_some() { si(112) } else { si(56) };
+                    let gap = if dm.sc_price.is_some() { si(8) } else { si(2) };
+                    let y0 = cur_bottom - row_h;
+                    if y0 < pad_top {
+                        break;
+                    }
+                    visible.push((dm, y0, cur_bottom));
+                    cur_bottom = y0 - gap;
+                }
+                visible.reverse();
+
+                for (i, (dm, y0, y1)) in visible.into_iter().enumerate() {
+                    if let Some(price) = dm.sc_price {
+                        // SuperChat rich card (price-tiered header + tinted body + bright left accent bar)
+                        let (ar, ag, ab) = sc_tier_accent(price);
+                        let card_x0 = panel_x0 + si(10);
+                        let card_x1 = panel_x1 - si(10);
+                        let hdr_h = si(44);
+                        // Header bar
+                        blend_rect(pixels, w, h, card_x0, y0, card_x1, y0 + hdr_h, ar, ag, ab, 178);
+                        // Body
+                        blend_rect(pixels, w, h, card_x0, y0 + hdr_h, card_x1, y1, ar / 3, ag / 3, ab / 3, 188);
+                        // Left accent stripe + subtle border
+                        blend_rect(pixels, w, h, card_x0, y0, card_x0 + si(6), y1, ar, ag, ab, 255);
+                        blend_rect(pixels, w, h, card_x0, y0, card_x1, y0 + px1, 255, 255, 255, 58);
+                        blend_rect(pixels, w, h, card_x0, y1 - px1, card_x1, y1, ar, ag, ab, 110);
+
+                        let hdr_cy = (y0 + y0 + hdr_h) as f32 * 0.5;
+                        let mut hx = (card_x0 + si(16)) as f32;
+                        if dm.guard_level > 0 {
+                            let (gr, gg, gb) = guard_badge_color(dm.guard_level);
+                            let pw = draw_inline_pill(pixels, w, h, hx, hdr_cy, sf(17.5), guard_level_name(dm.guard_level), (gr, gg, gb, 235), (255, 255, 255, 255), s);
+                            hx += pw + sf(8.0);
+                        }
+                        if let Some(ref medal) = dm.medal_name {
+                            let mlbl = if dm.medal_level > 0 {
+                                format!("{medal} {}", dm.medal_level)
+                            } else {
+                                medal.clone()
+                            };
+                            let pw = draw_inline_pill(pixels, w, h, hx, hdr_cy, sf(16.5), &mlbl, (20, 28, 44, 175), (255, 240, 196, 245), s);
+                            hx += pw + sf(8.0);
+                        }
+                        let price_str = format!("SC  ¥{:.0}", price);
+                        let price_rx = (card_x1 - si(14)) as f32;
+                        let price_w = draw_text_right(pixels, w, h, FontRole::Phigros, sf(22.0), price_rx, hdr_cy, &price_str, (255, 248, 224, 255), true, true);
+                        let max_u_w = (price_rx - price_w - sf(12.0) - hx).max(0.0);
+                        let safe_u = ellipsize_text(FontRole::Bold, sf(23.0), &dm.user, max_u_w, false);
+                        draw_text_line(pixels, w, h, FontRole::Bold, sf(23.0), hx, hdr_cy, &safe_u, (255, 255, 255, 255), false, true);
+
+                        let body_cy = (y0 + hdr_h + y1) as f32 * 0.5;
+                        let body_x = (card_x0 + si(18)) as f32;
+                        let body_max_w = (card_x1 - card_x0 - si(34)) as f32;
+                        let safe_body = ellipsize_text(FontRole::Regular, sf(25.5), &dm.text, body_max_w, false);
+                        draw_text_line(pixels, w, h, FontRole::Regular, sf(25.5), body_x, body_cy, &safe_body, (252, 254, 255, 255), false, true);
+                    } else {
+                        let dy = (y0 + y1) / 2;
+                        if dm.guard_level > 0 {
+                            let (gr, gg, gb) = guard_badge_color(dm.guard_level);
+                            blend_rect(pixels, w, h, panel_x0 + px1, y0, panel_x1 - px1, y1, gr, gg, gb, 28);
+                            blend_rect(pixels, w, h, panel_x0 + px1, y0 + si(6), panel_x0 + si(5), y1 - si(6), gr, gg, gb, 220);
+                        } else if i % 2 == 1 {
+                            blend_rect(pixels, w, h, panel_x0 + px1, y0, panel_x1 - px1, y1, 255, 255, 255, 6);
+                        }
+                        let mut lx = (panel_x0 + si(16)) as f32;
+                        if dm.guard_level > 0 {
+                            let (gr, gg, gb) = guard_badge_color(dm.guard_level);
+                            let pw = draw_inline_pill(pixels, w, h, lx, dy as f32, sf(18.0), guard_level_name(dm.guard_level), (gr, gg, gb, 215), (255, 255, 255, 255), s);
+                            lx += pw + sf(8.0);
+                        }
+                        if let Some(ref medal) = dm.medal_name {
+                            let mlbl = if dm.medal_level > 0 {
+                                format!("{medal} {}", dm.medal_level)
+                            } else {
+                                medal.clone()
+                            };
+                            let (mr, mg, mb) = medal_badge_color(dm.medal_level);
+                            let pw = draw_inline_pill(pixels, w, h, lx, dy as f32, sf(17.5), &mlbl, (mr, mg, mb, 165), (245, 250, 255, 248), s);
+                            lx += pw + sf(8.0);
+                        }
+                        let u_str = format!("{}  ", dm.user);
+                        let uw = draw_text_line(
                             pixels,
                             w,
                             h,
-                            panel_x0 + px1,
-                            dy - line_h / 2,
-                            panel_x1 - px1,
-                            dy + line_h / 2,
-                            255,
-                            255,
-                            255,
-                            6,
+                            FontRole::Bold,
+                            sf(25.5),
+                            lx,
+                            dy as f32,
+                            &u_str,
+                            user_name_color(dm.guard_level),
+                            false,
+                            true,
+                        );
+                        let rem_w = ((panel_x1 - si(18)) as f32 - (lx + uw)).max(0.0);
+                        let safe_txt = ellipsize_text(FontRole::Regular, sf(25.5), &dm.text, rem_w, false);
+                        draw_text_line(
+                            pixels,
+                            w,
+                            h,
+                            FontRole::Regular,
+                            sf(25.5),
+                            lx + uw,
+                            dy as f32,
+                            &safe_txt,
+                            (238, 244, 252, 248),
+                            false,
+                            true,
                         );
                     }
-                    let lx = (panel_x0 + si(18)) as f32;
-                    let u_str = format!("{user}  ");
-                    let uw = draw_text_line(
-                        pixels,
-                        w,
-                        h,
-                        FontRole::Bold,
-                        sf(26.0),
-                        lx,
-                        dy as f32,
-                        &u_str,
-                        (134, 214, 255, 248),
-                        false,
-                        true,
-                    );
-                    let safe_txt = ellipsize_text(FontRole::Regular, sf(26.0), text, (max_w - uw).max(0.0), false);
-                    draw_text_line(
-                        pixels,
-                        w,
-                        h,
-                        FontRole::Regular,
-                        sf(26.0),
-                        lx + uw,
-                        dy as f32,
-                        &safe_txt,
-                        (238, 244, 252, 248),
-                        false,
-                        true,
-                    );
-                    dy += line_h;
                 }
             }
 
@@ -1515,44 +2092,81 @@ mod win_impl {
                     true,
                 );
             } else {
-                let line_h = si(52);
-                let max_ev = ((ev_y1 - ev_y0 - si(18)) / line_h).max(1) as usize;
+                let line_h = si(56);
+                let max_ev = ((ev_y1 - ev_y0 - si(16)) / line_h).max(1) as usize;
                 let start = event_items.len().saturating_sub(max_ev);
-                let mut ey = ev_y0 + si(9) + line_h / 2;
-                let max_w = (panel_x1 - panel_x0 - si(52)) as f32;
+                let mut ey = ev_y0 + si(8) + line_h / 2;
+                let right_x = (panel_x1 - si(16)) as f32;
                 for ev in &event_items[start..] {
-                    let pip_cx = (panel_x0 + si(22)) as f32;
-                    let pip_cy = ey as f32;
-                    let d = sf(5.2);
-                    aa_poly(
-                        pixels,
-                        w,
-                        h,
-                        &[
-                            (pip_cx, pip_cy - d),
-                            (pip_cx + d, pip_cy),
-                            (pip_cx, pip_cy + d),
-                            (pip_cx - d, pip_cy),
-                        ],
-                        253,
-                        224,
-                        118,
-                        235,
-                    );
-                    let safe_ev = ellipsize_text(FontRole::Regular, sf(24.0), ev, max_w, false);
-                    draw_text_line(
-                        pixels,
-                        w,
-                        h,
-                        FontRole::Regular,
-                        sf(24.0),
-                        (panel_x0 + si(38)) as f32,
-                        pip_cy,
-                        &safe_ev,
-                        (244, 234, 204, 245),
-                        false,
-                        true,
-                    );
+                    let row_y0 = ey - line_h / 2 + si(2);
+                    let row_y1 = ey + line_h / 2 - si(2);
+                    let (tag_lbl, bg_col, pill_bg, text_col) = match ev.kind {
+                        ActivityKind::Gift => (
+                            "送礼",
+                            Some((245, 178, 56, 36)),
+                            (235, 162, 42, 225),
+                            (255, 238, 192, 252),
+                        ),
+                        ActivityKind::Guard(lvl) => {
+                            let (gr, gg, gb) = guard_badge_color(lvl);
+                            (
+                                guard_level_name(lvl),
+                                Some((gr, gg, gb, 54)),
+                                (gr, gg, gb, 235),
+                                (255, 246, 214, 255),
+                            )
+                        }
+                        ActivityKind::Follow => (
+                            "关注",
+                            Some((46, 204, 140, 28)),
+                            (38, 184, 124, 215),
+                            (212, 252, 234, 248),
+                        ),
+                        ActivityKind::Like => (
+                            "点赞",
+                            Some((242, 98, 146, 24)),
+                            (228, 86, 134, 210),
+                            (254, 220, 232, 246),
+                        ),
+                        ActivityKind::Enter => (
+                            "进场",
+                            None,
+                            (64, 118, 168, 175),
+                            (204, 222, 242, 230),
+                        ),
+                        ActivityKind::System => (
+                            "动态",
+                            None,
+                            (100, 116, 139, 170),
+                            (232, 238, 246, 240),
+                        ),
+                    };
+
+                    if let Some((br, bg, bb, ba)) = bg_col {
+                        blend_rect(pixels, w, h, panel_x0 + si(8), row_y0, panel_x1 - si(8), row_y1, br, bg, bb, ba);
+                        blend_rect(pixels, w, h, panel_x0 + si(8), row_y0, panel_x0 + si(12), row_y1, pill_bg.0, pill_bg.1, pill_bg.2, 240);
+                    }
+
+                    let mut lx = (panel_x0 + si(20)) as f32;
+                    let pw = draw_inline_pill(pixels, w, h, lx, ey as f32, sf(18.0), tag_lbl, pill_bg, (255, 255, 255, 255), s);
+                    lx += pw + sf(10.0);
+
+                    let mut right_budget = right_x;
+                    if let Some(ref hl) = ev.highlight {
+                        if matches!(ev.kind, ActivityKind::Gift) {
+                            let hw = draw_text_right(pixels, w, h, FontRole::Phigros, sf(21.0), right_x, ey as f32, hl, (255, 224, 118, 252), true, true);
+                            right_budget -= hw + sf(10.0);
+                        }
+                    }
+
+                    if !ev.user.is_empty() {
+                        let u_str = format!("{} ", ev.user);
+                        let uw = draw_text_line(pixels, w, h, FontRole::Bold, sf(23.5), lx, ey as f32, &u_str, (248, 251, 255, 255), false, true);
+                        lx += uw;
+                    }
+                    let rem = (right_budget - lx).max(0.0);
+                    let safe_detail = ellipsize_text(FontRole::Regular, sf(23.5), &ev.detail, rem, false);
+                    draw_text_line(pixels, w, h, FontRole::Regular, sf(23.5), lx, ey as f32, &safe_detail, text_col, false, true);
                     ey += line_h;
                 }
             }

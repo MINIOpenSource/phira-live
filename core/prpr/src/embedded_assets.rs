@@ -72,6 +72,11 @@ pub fn read_asset(rel_path: &str) -> Option<Vec<u8>> {
 /// - Windows: `%APPDATA%\PhiraLive\<role>` (fallback `%USERPROFILE%\.phira-live\<role>`)
 /// - Other desktops: `~/.phira-live/<role>`
 pub fn desktop_app_dir(role: &str) -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("PHIRA_LIVE_DATA_DIR") {
+        let p = PathBuf::from(override_dir).join(role);
+        let _ = std::fs::create_dir_all(&p);
+        return p;
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {

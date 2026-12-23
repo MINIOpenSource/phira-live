@@ -25,6 +25,7 @@
 # Runtime data & OS junk
 /data/
 /cache/
+/replays/
 *.log
 *.bak
 .DS_Store

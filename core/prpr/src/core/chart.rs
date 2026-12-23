@@ -151,84 +151,11 @@ impl Chart {
             effect.update(res);
         }
         #[cfg(feature = "video")]
-        if !crate::mirror::tablet_shader_offload_active() {
-            for (video, _) in &mut self.extra.videos {
-                if let Err(err) = video.update(res.time) {
-                    tracing::warn!("video error: {err:?}");
-                }
+        for (video, _) in &mut self.extra.videos {
+            if let Err(err) = video.update(res.time) {
+                tracing::warn!("video error: {err:?}");
             }
         }
-    }
-
-    /// Renders ONLY hit-independent layers (videos + zero-note decorative lines + chart effects)
-    /// for PC lookahead offload (`t + 250ms`).
-    pub fn render_bg_only(&self, ui: &mut Ui, res: &mut Resource) {
-        res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(if res.config.flip_x() { -1. } else { 1. }, -1.)), |res| {
-            #[cfg(feature = "video")]
-            for (video, attach) in &self.extra.videos {
-                if let Some(attach) = attach {
-                    let line = &self.lines[attach.line];
-                    let color = line.color.now_opt().unwrap_or(res.judge_line_color);
-                    let line_scale = line.object.scale.now_with_def(1.0, 1.0);
-                    let tr = line
-                        .fetch_pos(res, &self.lines)
-                        .component_mul(&Vector::new(attach.position_x_factor, attach.position_y_factor));
-                    let mat = Rotation2::new(line.fetch_rot(&self.lines).to_radians() * attach.rotation_factor)
-                        .to_homogeneous()
-                        .append_nonuniform_scaling(&Vector::new(1., -1.))
-                        .append_translation(&tr);
-                    res.apply_model_of(&mat, |res| {
-                        video.render(res.time, res.aspect_ratio, color, Some((line_scale.x, line_scale.y, attach.scale_x_mode, attach.scale_y_mode)));
-                    });
-                } else {
-                    res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(1., -1.)), |res| {
-                        video.render(res.time, res.aspect_ratio, WHITE, None);
-                    });
-                }
-            }
-
-            let mut guard = self.bpm_list.borrow_mut();
-            for id in &self.order {
-                if self.lines[*id].notes.is_empty() {
-                    self.lines[*id].render(ui, res, &self.lines, &mut guard, &self.settings, *id);
-                }
-            }
-            drop(guard);
-            res.note_buffer.borrow_mut().draw_all();
-        });
-    }
-
-    /// Renders ONLY hit-dependent interactive layers (judge lines that have notes + notes)
-    /// and preserves all local screen-space chart shaders so note/line shaders stay 100% intact.
-    pub fn render_interactive_only(&self, ui: &mut Ui, res: &mut Resource) {
-        res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(if res.config.flip_x() { -1. } else { 1. }, -1.)), |res| {
-            let mut guard = self.bpm_list.borrow_mut();
-            for id in &self.order {
-                if !self.lines[*id].notes.is_empty() {
-                    self.lines[*id].render(ui, res, &self.lines, &mut guard, &self.settings, *id);
-                }
-            }
-            drop(guard);
-            res.note_buffer.borrow_mut().draw_all();
-            if res.config.sample_count > 1 {
-                unsafe { get_internal_gl() }.flush();
-                if let Some(target) = &res.chart_target {
-                    target.blit();
-                }
-            }
-            if !res.no_effect {
-                let render = |res: &mut Resource| {
-                    for effect in &self.extra.effects {
-                        effect.render(res);
-                    }
-                };
-                if res.config.flip_x() {
-                    res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(-1., 1.)), render);
-                } else {
-                    render(res);
-                }
-            }
-        });
     }
 
     pub fn render(&self, ui: &mut Ui, res: &mut Resource) {

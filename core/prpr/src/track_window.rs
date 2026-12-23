@@ -163,12 +163,8 @@ pub fn toggle_stream() -> bool {
 fn state_lock() -> &'static Mutex<TrackState> {
     STATE.get_or_init(|| {
         let mut st = TrackState::default();
-        let idle_candidates = [
-            PathBuf::from("assets").join("background.jpg"),
-            PathBuf::from("background.jpg"),
-        ];
-        if let Some(p) = idle_candidates.iter().find(|p| p.exists()) {
-            st.idle_bg = build_blurred_bg(p, 1);
+        if let Some(bytes) = crate::embedded_assets::read_asset("background.jpg") {
+            st.idle_bg = build_blurred_bg_bytes(&bytes, 1);
             st.bg_version = 1;
         }
         Mutex::new(st)
@@ -225,6 +221,15 @@ fn box_blur_rgb(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
 
 fn build_blurred_bg(path: &Path, version: u64) -> Option<CachedBg> {
     let img = image::open(path).ok()?;
+    build_blurred_bg_image(img, version)
+}
+
+fn build_blurred_bg_bytes(bytes: &[u8], version: u64) -> Option<CachedBg> {
+    let img = image::load_from_memory(bytes).ok()?;
+    build_blurred_bg_image(img, version)
+}
+
+fn build_blurred_bg_image(img: image::DynamicImage, version: u64) -> Option<CachedBg> {
     let iw = img.width().max(1);
     let ih = img.height().max(1);
 

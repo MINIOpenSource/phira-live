@@ -10,39 +10,39 @@
 
 ## 构建命令
 
-所有构建产物统一输出至根目录 `release/`，默认版本号为 `0.2.1`（可通过 `-Version` 覆盖）。
+所有构建产物统一输出至根目录 `release/`，默认版本号为 `0.2.2`（可通过 `-Version` 覆盖）。
 
 ### Windows Server
 
 ```powershell
-.\scripts\build-win-server.ps1 -Version 0.2.1
+.\scripts\build-win-server.ps1 -Version 0.2.2
 ```
 
-产物：`release/PLS-0.2.1.exe`
+产物：`release/PLS-0.2.2.exe`
 
 ### Windows Client
 
 ```powershell
-.\scripts\build-win-client.ps1 -Version 0.2.1
+.\scripts\build-win-client.ps1 -Version 0.2.2
 ```
 
-产物：`release/PLC-0.2.1.exe`
+产物：`release/PLC-0.2.2.exe`
 
 ### Android (arm64)
 
 ```powershell
-.\scripts\build-android.ps1 -Version 0.2.1
+.\scripts\build-android.ps1 -Version 0.2.2
 ```
 
-附加 `-Install` 可直接通过 `adb` 安装。产物：`release/PLC-0.2.1.apk`
+附加 `-Install` 可直接通过 `adb` 安装。产物：`release/PLC-0.2.2.apk`
 
 ### HarmonyOS (arm64)
 
 ```powershell
-.\scripts\build-ohos.ps1 -Version 0.2.1
+.\scripts\build-ohos.ps1 -Version 0.2.2
 ```
 
-附加 `-HdcTarget 192.168.11.1:34885` 可自动推送到设备下载目录。产物：`release/PLC-0.2.1.hap`
+附加 `-HdcTarget 192.168.11.1:34885` 可自动推送到设备下载目录。产物：`release/PLC-0.2.2.hap`
 
 ### iOS / iPadOS (arm64)
 
@@ -53,6 +53,20 @@
 ```
 
 完整未签名 `.ipa` 打包流程见 `.github/workflows/release.yml`。
+
+## 测试与网络环境模拟
+
+执行全套弱网丢包、断链重连、四人赛事并发选图与单文件启动测试：
+
+```powershell
+.\scripts\test-stability.ps1
+```
+
+启动独立的本地网络损伤代理（用于对真实 `PLC` 与 `PLS` 注入延迟、抖动、丢包阻塞、限速与周期断链）：
+
+```powershell
+.\scripts\test-stability.ps1 -StartLiveProxy -Listen 127.0.0.1:29583 -Target 127.0.0.1:29483 -LatencyMs 60 -JitterMs 40 -LossPct 20 -BandwidthKbps 256 -DropEveryMs 15000 -BlackoutMs 2500
+```
 
 ## 架构说明
 

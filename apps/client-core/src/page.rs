@@ -49,7 +49,14 @@ use std::{
 use tracing::warn;
 
 pub fn thumbnail_path(path: &str) -> Result<PathBuf> {
-    Ok(format!("{}/{}", dir::cache_image_local()?, path.replace('/', "_")).into())
+    let safe: String = path
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    Ok(format!("{}/{safe}", dir::cache_image_local()?).into())
 }
 
 pub fn illustration_task(notify: Arc<Notify>, path: String, full: bool) -> Task<Result<(DynamicImage, Option<DynamicImage>)>> {

@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.2.1)'
+        description: 'Release version (e.g. 0.2.2)'
         required: true
-        default: '0.2.1'
+        default: '0.2.2'
 
 permissions:
   contents: write
@@ -333,6 +333,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -341,6 +343,30 @@ jobs:
       - name: List Release Assets
         run: ls -lh dist/
 
+      - name: Prepare Release Notes
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          ver = os.environ["VER"]
+          notes = ""
+          if os.path.exists("CHANGELOG.md"):
+              text = open("CHANGELOG.md", "r", encoding="utf-8").read()
+              m = re.search(rf"^##\s+{re.escape(ver)}\s*$([\s\S]*?)(?=^##\s+|\Z)", text, re.M)
+              if m:
+                  notes = m.group(1).strip()
+          with open("release_body.md", "w", encoding="utf-8") as out:
+              out.write(f"## 产物说明\n\n")
+              out.write(f"- `PLS-{ver}.exe`：Windows Server\n")
+              out.write(f"- `PLC-{ver}.exe`：Windows Client\n")
+              out.write(f"- `PLC-{ver}.apk`：Android (arm64)\n")
+              out.write(f"- `PLC-{ver}.hap`：HarmonyOS (arm64，未签名)\n")
+              out.write(f"- `PLC-{ver}.ipa`：iOS / iPadOS (arm64，未签名)\n")
+              if notes:
+                  out.write(f"\n## 更新内容\n\n{notes}\n")
+          PY
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -348,11 +374,4 @@ jobs:
           name: Phira Live ${{ needs.meta.outputs.version }}
           files: dist/*
           generate_release_notes: false
-          body: |
-            Phira Live ${{ needs.meta.outputs.version }}
-
-            - `PLS-${{ needs.meta.outputs.version }}.exe`：Windows Server
-            - `PLC-${{ needs.meta.outputs.version }}.exe`：Windows Client
-            - `PLC-${{ needs.meta.outputs.version }}.apk`：Android (arm64)
-            - `PLC-${{ needs.meta.outputs.version }}.hap`：HarmonyOS (arm64，未签名)
-            - `PLC-${{ needs.meta.outputs.version }}.ipa`：iOS / iPadOS (arm64，未签名)
+          body_path: release_body.md

@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.2.1",
+    [string]$Version = "0.2.2",
     [string]$SdkRoot = "D:\android-sdk",
     [string]$BuildTools = "35.0.0",
     [string]$Platform = "android-35"

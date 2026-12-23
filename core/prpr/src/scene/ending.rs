@@ -243,11 +243,35 @@ impl EndingScene {
             .size(0.62)
             .color(WHITE)
             .draw_using(&BOLD_FONT);
-        ui.text(format!("·  结算  ·  {jm_str}"))
+        let match_sum = crate::tournament::get_match_summary();
+        let series_lbl = if match_sum.format.is_bo() {
+            let mut s = format!(
+                "  ·  {}  {} {} : {} {}",
+                match_sum.format.label(),
+                match_sum.red_name,
+                match_sum.red_wins,
+                match_sum.blue_wins,
+                match_sum.blue_name
+            );
+            if match_sum.red_wins >= match_sum.target_wins {
+                s.push_str(&format!(" ({}完胜)", match_sum.red_name));
+            } else if match_sum.blue_wins >= match_sum.target_wins {
+                s.push_str(&format!(" ({}完胜)", match_sum.blue_name));
+            } else if match_sum.target_wins >= 2
+                && (match_sum.red_wins + 1 == match_sum.target_wins
+                    || match_sum.blue_wins + 1 == match_sum.target_wins)
+            {
+                s.push_str(" (赛点)");
+            }
+            s
+        } else {
+            String::new()
+        };
+        ui.text(format!("·  结算  ·  {jm_str}{series_lbl}"))
             .pos(hdr_r.right() + 0.024, top_y)
             .anchor(0.0, 0.5)
             .no_baseline()
-            .size(0.37)
+            .size(0.35)
             .color(Color::from_rgba(168, 216, 255, 238))
             .draw_using(&BOLD_FONT);
 
@@ -325,14 +349,30 @@ impl EndingScene {
             .color(accent_col)
             .draw_using(&PGR_FONT);
 
-        ui.text(&act.peer_ip)
+        let act_label = if !act.player_name.trim().is_empty() {
+            if act.team > 0 {
+                format!("{}  ·  {}", act.player_name, crate::tournament::team_label(act.team))
+            } else {
+                act.player_name.clone()
+            }
+        } else if act.team > 0 {
+            format!("{}  ·  {}", act.peer_ip, crate::tournament::team_label(act.team))
+        } else {
+            act.peer_ip.clone()
+        };
+        let act_name_col = match act.team {
+            1 => Color::from_rgba(255, 162, 174, 248),
+            2 => Color::from_rgba(148, 212, 255, 248),
+            _ => Color::from_rgba(214, 228, 248, 245),
+        };
+        ui.text(act_label)
             .pos(bx0, -0.385)
             .anchor(0.0, 0.5)
             .no_baseline()
-            .size(0.32)
+            .size(0.34)
             .max_width(0.58)
-            .color(Color::from_rgba(196, 214, 238, 238))
-            .draw_using(&PGR_FONT);
+            .color(act_name_col)
+            .draw_using(&BOLD_FONT);
 
         ui.text(format!(
             "总分 {:07}  (#{})",
@@ -527,13 +567,24 @@ impl EndingScene {
                 .color(rk_bar)
                 .draw_using(&PGR_FONT);
 
-            ui.text(p.seat.to_string())
+            let p_disp = if !p.player_name.trim().is_empty() {
+                format!("{} · {}", p.seat, p.player_name)
+            } else {
+                p.seat.to_string()
+            };
+            let p_name_col = match p.team {
+                1 => Color::from_rgba(255, 176, 186, 252),
+                2 => Color::from_rgba(156, 216, 255, 252),
+                _ => WHITE,
+            };
+            ui.text(p_disp)
                 .pos(rr.x + 0.095, top_ry)
                 .anchor(0.0, 0.5)
                 .no_baseline()
-                .size(0.38)
-                .color(WHITE)
-                .draw_using(&PGR_FONT);
+                .max_width(0.24)
+                .size(0.32)
+                .color(p_name_col)
+                .draw_using(&BOLD_FONT);
 
             let p_fc = p.max_combo == p.num_of_notes && p.num_of_notes > 0;
             let p_icon = &self.icons[icon_index(p.score, p_fc)];
@@ -1165,6 +1216,9 @@ impl Scene for EndingScene {
             0 => NextScene::None,
             1 => NextScene::Pop,
             2 => {
+                if crate::mirror::receiver_enabled() {
+                    crate::smtc::stop();
+                }
                 if let Some(rec) = &self.best_record {
                     NextScene::PopNWithResult(2, Box::new(rec.clone()))
                 } else {

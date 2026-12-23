@@ -135,12 +135,17 @@ mod dir {
     use crate::{CACHE_DIR, DATA_PATH};
 
     fn ensure(s: &str) -> Result<String> {
-        let s = format!("{}/{}", DATA_PATH.lock().unwrap().as_ref().map(|it| it.as_str()).unwrap_or("."), s);
-        let path = std::path::Path::new(&s);
-        if !path.exists() {
-            std::fs::create_dir_all(path)?;
+        let p = std::path::Path::new(s);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let base = DATA_PATH.lock().unwrap().clone().unwrap_or_else(|| ".".to_owned());
+            std::path::Path::new(&base).join(s)
+        };
+        if !full.exists() {
+            std::fs::create_dir_all(&full)?;
         }
-        Ok(s)
+        Ok(full.to_string_lossy().into_owned())
     }
 
     pub fn cache() -> Result<String> {
@@ -219,6 +224,35 @@ async fn the_main() -> Result<()> {
 
     let dir = dir::root()?;
     log::register_with_dir(std::path::Path::new(&dir).join("logs"));
+    {
+        let cid_path = std::path::Path::new(&dir).join("client_id.txt");
+        let cid = std::fs::read_to_string(&cid_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let fresh = prpr::mirror::generate_fresh_client_id();
+                let _ = std::fs::write(&cid_path, &fresh);
+                fresh
+            });
+        prpr::mirror::set_persistent_client_id(cid);
+
+        let manual_ip_path = std::path::Path::new(&dir).join("normal_manual_ip.txt");
+        if let Ok(saved_ip) = std::fs::read_to_string(&manual_ip_path) {
+            let trimmed = saved_ip.trim();
+            if !trimmed.is_empty() {
+                prpr::mirror::set_normal_manual_host(Some(trimmed.to_string()));
+            }
+        }
+
+        let tm_ip_path = std::path::Path::new(&dir).join("tournament_manual_ip.txt");
+        if let Ok(saved_tm_ip) = std::fs::read_to_string(&tm_ip_path) {
+            let trimmed = saved_tm_ip.trim();
+            if !trimmed.is_empty() {
+                prpr::mirror::set_saved_tournament_host(Some(trimmed.to_string()));
+            }
+        }
+    }
     let mut data: Data = std::fs::read_to_string(format!("{dir}/data.json"))
         .map_err(anyhow::Error::new)
         .and_then(|s| Ok(serde_json::from_str(&s)?))
@@ -266,29 +300,6 @@ async fn the_main() -> Result<()> {
     prpr::mirror::ensure_started();
     let initial_scene: Box<dyn prpr::scene::Scene> = Box::new(MainScene::new(font).await?);
 
-    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-    let ssaa_rt: std::rc::Rc<std::cell::RefCell<Option<(u32, u32, RenderTarget)>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-    let mut main = {
-        let ssaa_clone = std::rc::Rc::clone(&ssaa_rt);
-        Main::new(initial_scene, TimeManager::default(), move || {
-            let (rw, rh) = (
-                (screen_width().round().max(1.0) as u32).saturating_mul(2).min(7680),
-                (screen_height().round().max(1.0) as u32).saturating_mul(2).min(4320),
-            );
-            let mut guard = ssaa_clone.borrow_mut();
-            let need_new = guard.as_ref().map(|(w, h, _)| *w != rw || *h != rh).unwrap_or(true);
-            if need_new {
-                let rt = render_target(rw, rh);
-                rt.texture.set_filter(FilterMode::Linear);
-                *guard = Some((rw, rh, rt));
-            }
-            guard.as_ref().map(|(_, _, rt)| rt.clone())
-        })
-        .await?
-    };
-    #[cfg(any(target_os = "android", target_env = "ohos"))]
     let mut main = Main::new(initial_scene, TimeManager::default(), None).await?;
 
     let tm = TimeManager::default();
@@ -345,13 +356,6 @@ async fn the_main() -> Result<()> {
         last_frame_start = frame_start as f32;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             main.update()?;
-            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-            {
-                prpr::ui::set_global_ui_render_target(None);
-                main.viewport = None;
-                main.render(&mut painter)?;
-            }
-            #[cfg(any(target_os = "android", target_env = "ohos"))]
             main.render(&mut painter)?;
             if let Ok(paused) = rx.try_recv() {
                 if paused {

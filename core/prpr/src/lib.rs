@@ -38,6 +38,9 @@ pub mod meta_window;
 #[cfg(not(feature = "server"))]
 pub mod meta_window {
     pub fn start_offscreen_worker() {}
+    pub fn remove_matching_queue_item(_chart_id: Option<i32>, _chart_name: &str) -> bool {
+        false
+    }
 }
 pub mod mirror;
 pub mod parse;
@@ -121,12 +124,14 @@ pub mod smtc {
     pub fn set_playing_track(_title: String, _artist: String, _album: String, _cover: Option<PathBuf>, _dur: f64) {}
     pub fn set_paused_track(_title: String, _artist: String, _album: String, _cover: Option<PathBuf>, _dur: f64) {}
     pub fn update_progress(_pos: f64, _dur: f64, _paused: bool) {}
+    pub fn pause_at_end(_dur: f64) {}
     pub fn stop() {}
 }
 #[cfg(feature = "server")]
 pub mod spout_out;
 pub mod task;
 pub mod time;
+pub mod tournament;
 #[cfg(feature = "server")]
 pub mod track_window;
 #[cfg(not(feature = "server"))]

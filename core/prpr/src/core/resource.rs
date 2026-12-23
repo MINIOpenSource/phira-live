@@ -624,7 +624,12 @@ impl Resource {
 
         let emitter = ParticleEmitter::new(&res_pack, note_scale, res_pack.info.hide_particles)?;
 
-        let no_effect = config.disable_effect || has_no_effect;
+        let disable_effect = if crate::mirror::receiver_enabled() && !crate::rephi::is_offline_rendering() {
+            !crate::mirror::host_shader_enabled()
+        } else {
+            config.disable_effect
+        };
+        let no_effect = disable_effect || has_no_effect;
 
         macroquad::window::gl_set_drawcall_buffer_capacity(MAX_SIZE * 4, MAX_SIZE * 6);
         Ok(Self {
@@ -695,14 +700,10 @@ impl Resource {
         self.last_vp = vp;
         if !self.no_effect || self.config.sample_count != 1 {
             #[cfg(target_env = "ohos")]
-            let (fw, fh) = if crate::mirror::tablet_shader_offload_active() {
-                (vp.2.max(1) as u32, vp.3.max(1) as u32)
-            } else {
-                (
-                    ((vp.2 as f32 * 0.5).round() as u32).max(1),
-                    ((vp.3 as f32 * 0.5).round() as u32).max(1),
-                )
-            };
+            let (fw, fh) = (
+                ((vp.2 as f32 * 0.5).round() as u32).max(1),
+                ((vp.3 as f32 * 0.5).round() as u32).max(1),
+            );
             #[cfg(not(target_env = "ohos"))]
             let (fw, fh) = (vp.2 as u32, vp.3 as u32);
             self.chart_target = Some(MSRenderTarget::new((fw, fh), self.config.sample_count));

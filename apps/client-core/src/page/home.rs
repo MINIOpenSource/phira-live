@@ -9,13 +9,13 @@ use inputbox::InputBox;
 use macroquad::prelude::*;
 use prpr::{
     config::JudgeMode,
-    core::BOLD_FONT,
+    core::{BOLD_FONT, PGR_FONT},
     ext::{poll_future, semi_black, semi_white, LocalTask, RectExt, SafeTexture, ScaleType},
     fs,
     info::ChartInfo,
     scene::{request_input, return_input, show_error, show_message, take_input, GameMode, LoadingScene, NextScene},
     task::Task,
-    ui::{button_hit_large, clip_rounded_rect, DRectButton, Dialog, Ui},
+    ui::{button_hit, button_hit_large, clip_rounded_rect, DRectButton, Dialog, RectButton, Ui},
 };
 use std::{
     borrow::Cow,
@@ -58,6 +58,15 @@ pub struct HomePage {
     tournament_last_tap_t: f32,
     tournament_exit_confirmed: Arc<AtomicBool>,
     tournament_load_task: LocalTask<Result<LoadingScene>>,
+    normal_left_hold: Option<(u64, Vec2, f32)>,
+    bp_selected_key: Option<String>,
+    bp_card_rects: Vec<(String, Rect)>,
+    bp_cover_texs: std::collections::HashMap<String, SafeTexture>,
+    bp_confirm_rect: Rect,
+    bp_page: usize,
+    bp_prev_btn: RectButton,
+    bp_next_btn: RectButton,
+    tm_title_hold: Option<(u64, Vec2, f32)>,
 }
 
 impl HomePage {
@@ -92,6 +101,15 @@ impl HomePage {
             tournament_last_tap_t: -100.0,
             tournament_exit_confirmed: Arc::new(AtomicBool::new(false)),
             tournament_load_task: None,
+            normal_left_hold: None,
+            bp_selected_key: None,
+            bp_card_rects: Vec::new(),
+            bp_cover_texs: std::collections::HashMap::new(),
+            bp_confirm_rect: Rect::default(),
+            bp_page: 0,
+            bp_prev_btn: RectButton::new(),
+            bp_next_btn: RectButton::new(),
+            tm_title_hold: None,
         })
     }
 
@@ -151,48 +169,489 @@ impl HomePage {
         });
     }
 
-    fn render_tournament_ready(&self, ui: &mut Ui, s: &mut SharedState) {
-        s.render_fader(ui, |ui| {
-            ui.text("Phira Live 赛事模式准备阶段")
-                .pos(0.0, -0.05)
-                .anchor(0.5, 0.5)
-                .no_baseline()
-                .size(0.88)
-                .color(WHITE)
-                .draw_using(&BOLD_FONT);
+    fn render_tournament_ready(&mut self, ui: &mut Ui, s: &mut SharedState) {
+        let sync_opt = prpr::tournament::get_client_sync_state();
+        let has_pool = sync_opt.as_ref().is_some_and(|st| !st.pool.is_empty());
 
-            let (sub_text, sub_color) = if let Some(peer) = prpr::mirror::get_connected_peer() {
-                (format!("已连接到 {peer}"), Color::from_rgba(105, 245, 155, 255))
-            } else if let Some(target) = prpr::mirror::tablet_tournament_host() {
-                (format!("正在连接到 {target}..."), Color::from_rgba(255, 214, 105, 255))
-            } else {
-                ("未配置赛事服务器 IP".to_string(), Color::from_rgba(255, 140, 120, 255))
-            };
-
-            ui.text(sub_text)
-                .pos(0.0, 0.08)
-                .anchor(0.5, 0.5)
-                .no_baseline()
-                .size(0.46)
-                .color(sub_color)
-                .draw();
-
-            if let Some(status) = prpr::mirror::tablet_tournament_status() {
-                let is_warn = status.starts_with("连接被拒绝") || status.starts_with("电脑已切换");
-                ui.text(status)
-                    .pos(0.0, 0.20)
+        if !has_pool {
+            self.bp_card_rects.clear();
+            self.bp_confirm_rect = Rect::default();
+            s.render_fader(ui, |ui| {
+                ui.text("Phira Live 赛事模式")
+                    .pos(0.0, -0.10)
                     .anchor(0.5, 0.5)
                     .no_baseline()
-                    .size(if is_warn { 0.42 } else { 0.36 })
-                    .max_width(1.75)
-                    .color(if is_warn {
-                        Color::from_rgba(255, 162, 112, 252)
-                    } else {
-                        Color::from_rgba(140, 215, 255, 235)
-                    })
+                    .size(0.86)
+                    .color(WHITE)
+                    .draw_using(&BOLD_FONT);
+
+                let (sub_text, sub_color) = if let Some(peer) = prpr::mirror::get_connected_peer() {
+                    (format!("已连接 {peer}"), Color::from_rgba(105, 245, 155, 255))
+                } else if let Some(target) = prpr::mirror::tablet_tournament_host() {
+                    (format!("正在连接 {target}"), Color::from_rgba(255, 214, 105, 255))
+                } else {
+                    ("正在搜索主机".to_string(), Color::from_rgba(255, 214, 105, 255))
+                };
+
+                ui.text(sub_text)
+                    .pos(0.0, 0.03)
+                    .anchor(0.5, 0.5)
+                    .no_baseline()
+                    .size(0.46)
+                    .color(sub_color)
                     .draw();
+
+                if let Some(ref st) = sync_opt {
+                    if prpr::mirror::get_connected_peer().is_some() {
+                        let seat = (b'A' + (st.my_slot % 26)) as char;
+                        let name_part = if st.my_name.trim().is_empty() {
+                            format!("席位 {seat}")
+                        } else {
+                            format!("席位 {seat}  ·  {}", st.my_name)
+                        };
+                        let id_str = if st.my_team > 0 {
+                            format!("{name_part}  ·  {}", prpr::tournament::team_label(st.my_team))
+                        } else {
+                            name_part
+                        };
+                        let id_col = match st.my_team {
+                            1 => Color::from_rgba(255, 148, 162, 248),
+                            2 => Color::from_rgba(136, 206, 255, 248),
+                            _ => Color::from_rgba(168, 224, 255, 240),
+                        };
+                        ui.text(id_str)
+                            .pos(0.0, 0.14)
+                            .anchor(0.5, 0.5)
+                            .no_baseline()
+                            .size(0.42)
+                            .color(id_col)
+                            .draw_using(&BOLD_FONT);
+                    }
+                }
+
+                if let Some(status) = prpr::mirror::tablet_tournament_status() {
+                    let is_warn = status.starts_with("主机");
+                    ui.text(status)
+                        .pos(0.0, 0.25)
+                        .anchor(0.5, 0.5)
+                        .no_baseline()
+                        .size(if is_warn { 0.42 } else { 0.36 })
+                        .max_width(1.75)
+                        .color(if is_warn {
+                            Color::from_rgba(255, 162, 112, 252)
+                        } else {
+                            Color::from_rgba(140, 215, 255, 235)
+                        })
+                        .draw();
+                }
+            });
+            return;
+        }
+
+        // ==================== COLLABORATIVE CLIENT BAN / PICK CONSOLE ====================
+        let st = sync_opt.unwrap();
+        let top = ui.top;
+        let my_turn = st.is_my_turn();
+
+        // Decode newly synced cover thumbnails once into GPU textures
+        for item in &st.pool {
+            if !item.cover_jpeg_b64.is_empty() && !self.bp_cover_texs.contains_key(&item.chart_key) {
+                use base64::Engine as _;
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&item.cover_jpeg_b64) {
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        let rgba = img.to_rgba8();
+                        let tex = Texture2D::from_rgba8(
+                            rgba.width() as u16,
+                            rgba.height() as u16,
+                            rgba.as_raw(),
+                        );
+                        tex.set_filter(FilterMode::Linear);
+                        self.bp_cover_texs.insert(item.chart_key.clone(), SafeTexture::from(tex));
+                    }
+                }
             }
-        });
+        }
+
+        // Background dim for crisp readability over home background
+        ui.fill_rect(ui.screen_rect(), Color::from_rgba(6, 10, 18, 212));
+
+        // Top Bar: Title (left 9-tap exit / long-press IP) | Series Scoreboard (center) | My Identity (right)
+        let top_y = -top + 0.068;
+        ui.text("/ Phira Live")
+            .pos(-0.92, top_y)
+            .anchor(0.0, 0.5)
+            .no_baseline()
+            .size(0.52)
+            .color(WHITE)
+            .draw_using(&BOLD_FONT);
+
+        if st.is_bo {
+            let score_txt = format!(
+                "{}   {}  {} : {}  {}",
+                st.format_label, st.red_name, st.red_wins, st.blue_wins, st.blue_name
+            );
+            ui.text(score_txt)
+                .pos(0.0, top_y)
+                .anchor(0.5, 0.5)
+                .no_baseline()
+                .size(0.44)
+                .color(Color::from_rgba(255, 234, 156, 250))
+                .draw_using(&BOLD_FONT);
+        } else {
+            ui.text(&st.format_label)
+                .pos(0.0, top_y)
+                .anchor(0.5, 0.5)
+                .no_baseline()
+                .size(0.42)
+                .color(Color::from_rgba(162, 218, 255, 245))
+                .draw_using(&BOLD_FONT);
+        }
+
+        let seat = (b'A' + (st.my_slot % 26)) as char;
+        let me_lbl = match (st.my_name.trim().is_empty(), st.my_team) {
+            (true, 0) => format!("席位 {seat}"),
+            (true, tm) => format!("席位 {seat} · {}", prpr::tournament::team_label(tm)),
+            (false, 0) => format!("{seat} · {}", st.my_name),
+            (false, tm) => format!("{seat} · {} · {}", st.my_name, prpr::tournament::team_label(tm)),
+        };
+        let me_col = match st.my_team {
+            1 => Color::from_rgba(255, 138, 152, 250),
+            2 => Color::from_rgba(122, 204, 255, 250),
+            _ => Color::from_rgba(182, 224, 255, 245),
+        };
+        ui.text(me_lbl)
+            .pos(0.92, top_y)
+            .anchor(1.0, 0.5)
+            .no_baseline()
+            .max_width(0.55)
+            .size(0.36)
+            .color(me_col)
+            .draw_using(&BOLD_FONT);
+
+        // Turn Status Banner
+        let banner_r = Rect::new(-0.92, -top + 0.122, 1.84, 0.074);
+        let (banner_txt, banner_col, banner_bg) = if let Some(status) = prpr::mirror::tablet_tournament_status()
+            .filter(|s| s.starts_with("接收") || s.starts_with("主机"))
+        {
+            (status, Color::from_rgba(255, 212, 108, 252), Color::from_rgba(44, 34, 14, 220))
+        } else if my_turn {
+            if st.turn_is_pick {
+                (
+                    "当前回合：选图".to_string(),
+                    Color::from_rgba(92, 242, 174, 255),
+                    Color::from_rgba(16, 62, 48, 225),
+                )
+            } else {
+                (
+                    "当前回合：禁图".to_string(),
+                    Color::from_rgba(255, 118, 134, 255),
+                    Color::from_rgba(68, 20, 30, 225),
+                )
+            }
+        } else if st.turn_active {
+            let who = if let Some(sl) = st.turn_slot {
+                format!("席位 {}", (b'A' + (sl % 26)) as char)
+            } else if st.turn_team == 1 {
+                st.red_name.clone()
+            } else if st.turn_team == 2 {
+                st.blue_name.clone()
+            } else {
+                "选手".to_string()
+            };
+            let act = if st.turn_is_pick { "选图" } else { "禁图" };
+            (
+                format!("等待 {who} {act}"),
+                Color::from_rgba(176, 204, 236, 235),
+                Color::from_rgba(14, 22, 36, 205),
+            )
+        } else if let Some(ref pk) = st.picked_key {
+            let p_name = st
+                .pool
+                .iter()
+                .find(|p| &p.chart_key == pk)
+                .map(|p| format!("[{}] {}", p.tag, p.title))
+                .unwrap_or_default();
+            (
+                format!("已选定 {p_name}"),
+                Color::from_rgba(104, 228, 255, 248),
+                Color::from_rgba(14, 34, 52, 215),
+            )
+        } else {
+            (
+                "等待开始选图".to_string(),
+                Color::from_rgba(156, 176, 204, 225),
+                Color::from_rgba(12, 18, 30, 198),
+            )
+        };
+        ui.fill_rect(banner_r, banner_bg);
+        ui.fill_rect(Rect::new(banner_r.x, banner_r.y, 0.008, banner_r.h), banner_col);
+        ui.text(banner_txt)
+            .pos(banner_r.x + 0.026, banner_r.center().y)
+            .anchor(0.0, 0.5)
+            .no_baseline()
+            .max_width(1.78)
+            .size(0.36)
+            .color(banner_col)
+            .draw_using(&BOLD_FONT);
+
+        // Paginated 3x3 Map Pool Grid with Cover Art & Metadata
+        let per_page = 9usize;
+        let total_pages = st.pool.len().div_ceil(per_page).max(1);
+        if self.bp_page >= total_pages {
+            self.bp_page = total_pages - 1;
+        }
+        let start_idx = self.bp_page * per_page;
+        let page_slice = &st.pool[start_idx..(start_idx + per_page).min(st.pool.len())];
+
+        let grid_top = banner_r.bottom() + 0.020;
+        let foot_h = 0.115;
+        let grid_bot = top - foot_h - 0.018;
+        let cols = 3usize;
+        let rows = 3usize;
+        let gap_x = 0.020;
+        let gap_y = 0.018;
+        let card_w = (1.84 - gap_x * (cols as f32 - 1.0)) / cols as f32;
+        let card_h = ((grid_bot - grid_top - gap_y * (rows as f32 - 1.0)) / rows as f32).max(0.14);
+
+        if self
+            .bp_selected_key
+            .as_ref()
+            .is_some_and(|k| !st.pool.iter().any(|p| &p.chart_key == k))
+        {
+            self.bp_selected_key = None;
+        }
+
+        self.bp_card_rects.clear();
+        for (i, item) in page_slice.iter().enumerate() {
+            let c = i % cols;
+            let r = i / cols;
+            let cx = -0.92 + c as f32 * (card_w + gap_x);
+            let cy = grid_top + r as f32 * (card_h + gap_y);
+            let cr = Rect::new(cx, cy, card_w, card_h);
+            self.bp_card_rects.push((item.chart_key.clone(), cr));
+
+            let is_sel = self.bp_selected_key.as_deref() == Some(item.chart_key.as_str());
+            let is_dim = item.status_code == 1 || item.status_code == 3;
+            let (veil_col, rim_col, status_opt) = match item.status_code {
+                1 => (
+                    Color::from_rgba(18, 10, 14, 214),
+                    Color::from_rgba(238, 86, 104, 215),
+                    Some((format!("BAN · {}", item.status_by), Color::from_rgba(255, 118, 134, 250))),
+                ),
+                2 => (
+                    Color::from_rgba(10, 26, 38, 162),
+                    Color::from_rgba(88, 236, 176, 255),
+                    Some((format!("PICK · {}", item.status_by), Color::from_rgba(98, 248, 184, 255))),
+                ),
+                3 => (
+                    Color::from_rgba(8, 12, 18, 214),
+                    Color::from_rgba(116, 132, 158, 130),
+                    Some(("完赛".to_string(), Color::from_rgba(164, 182, 208, 225))),
+                ),
+                _ if is_sel => (
+                    Color::from_rgba(12, 34, 56, 142),
+                    Color::from_rgba(112, 228, 255, 255),
+                    Some(("已选".to_string(), Color::from_rgba(128, 236, 255, 255))),
+                ),
+                _ => (
+                    Color::from_rgba(8, 14, 24, 168),
+                    Color::from_rgba(78, 192, 255, 118),
+                    None,
+                ),
+            };
+
+            // Full-bleed cover artwork + dark readable veil
+            ui.fill_rect(cr, Color::from_rgba(12, 18, 30, 235));
+            if let Some(tex) = self.bp_cover_texs.get(&item.chart_key) {
+                let tint = if is_dim {
+                    Color::from_rgba(145, 145, 155, 255)
+                } else {
+                    WHITE
+                };
+                ui.fill_rect(cr, (**tex, cr, ScaleType::CropCenter, tint));
+            }
+            ui.fill_rect(cr, veil_col);
+
+            // Selection / status border
+            ui.fill_rect(Rect::new(cr.x, cr.y, if is_sel { 0.011 } else { 0.006 }, cr.h), rim_col);
+            if is_sel || item.status_code == 2 {
+                let b = if is_sel { 0.0045 } else { 0.003 };
+                ui.fill_rect(Rect::new(cr.x, cr.y, cr.w, b), rim_col);
+                ui.fill_rect(Rect::new(cr.x, cr.bottom() - b, cr.w, b), rim_col);
+                ui.fill_rect(Rect::new(cr.right() - b, cr.y, b, cr.h), rim_col);
+            }
+
+            let tag_col = if item.tag.starts_with("AT") {
+                Color::from_rgba(232, 92, 128, 245)
+            } else if item.tag.starts_with("IN") {
+                Color::from_rgba(228, 126, 62, 245)
+            } else if item.tag.starts_with("HD") {
+                Color::from_rgba(66, 158, 232, 245)
+            } else if item.tag.eq_ignore_ascii_case("TB") {
+                Color::from_rgba(218, 168, 42, 252)
+            } else {
+                Color::from_rgba(72, 188, 146, 245)
+            };
+            let tag_r = Rect::new(cr.x + 0.020, cr.y + 0.015, 0.090, 0.040);
+            ui.fill_rect(tag_r, tag_col);
+            ui.text(&item.tag)
+                .pos(tag_r.center().x, tag_r.center().y)
+                .anchor(0.5, 0.5)
+                .no_baseline()
+                .size(0.25)
+                .color(WHITE)
+                .draw_using(&PGR_FONT);
+
+            ui.text(format!("{} ({:.1})", item.level, item.difficulty))
+                .pos(tag_r.right() + 0.012, tag_r.center().y)
+                .anchor(0.0, 0.5)
+                .no_baseline()
+                .size(0.24)
+                .color(Color::from_rgba(218, 232, 250, if is_dim { 155 } else { 242 }))
+                .draw_using(&PGR_FONT);
+
+            if let Some((st_lbl, st_col)) = status_opt {
+                ui.text(st_lbl)
+                    .pos(cr.right() - 0.016, tag_r.center().y)
+                    .anchor(1.0, 0.5)
+                    .no_baseline()
+                    .max_width(card_w * 0.44)
+                    .size(0.23)
+                    .color(st_col)
+                    .draw_using(&BOLD_FONT);
+            }
+
+            ui.text(&item.title)
+                .pos(cr.x + 0.020, cr.y + cr.h * 0.48)
+                .anchor(0.0, 0.5)
+                .no_baseline()
+                .max_width(card_w - 0.036)
+                .size(0.35)
+                .color(if is_dim {
+                    Color::from_rgba(168, 178, 196, 200)
+                } else {
+                    WHITE
+                })
+                .draw_using(&BOLD_FONT);
+
+            let author_line = if !item.charter.trim().is_empty() {
+                format!("{}  /  {}", item.composer, item.charter)
+            } else {
+                item.composer.clone()
+            };
+            ui.text(author_line)
+                .pos(cr.x + 0.020, cr.y + cr.h * 0.69)
+                .anchor(0.0, 0.5)
+                .no_baseline()
+                .max_width(card_w - 0.036)
+                .size(0.22)
+                .color(Color::from_rgba(196, 212, 234, if is_dim { 140 } else { 225 }))
+                .draw();
+
+            let meta_line = if item.total_notes > 0 || item.track_length > 1.0 {
+                let secs = item.track_length.round() as u32;
+                let dur = format!("{}:{:02}", secs / 60, secs % 60);
+                if item.total_notes > 0 {
+                    format!(
+                        "{} Notes · {} · {:.1}/{} NPS",
+                        item.total_notes, dur, item.avg_nps, item.peak_nps
+                    )
+                } else {
+                    dur
+                }
+            } else {
+                String::new()
+            };
+            if !meta_line.is_empty() {
+                ui.text(meta_line)
+                    .pos(cr.x + 0.020, cr.bottom() - 0.022)
+                    .anchor(0.0, 0.5)
+                    .no_baseline()
+                    .max_width(card_w - 0.036)
+                    .size(0.21)
+                    .color(Color::from_rgba(142, 212, 250, if is_dim { 130 } else { 225 }))
+                    .draw_using(&PGR_FONT);
+            }
+        }
+
+        // Bottom Bar: Pagination (left) + Selected Info / Confirm Button (right)
+        let foot_y = top - foot_h + 0.012;
+        if total_pages > 1 {
+            let prev_r = Rect::new(-0.92, foot_y, 0.16, 0.086);
+            let next_r = Rect::new(-0.56, foot_y, 0.16, 0.086);
+            self.bp_prev_btn.set(ui, prev_r);
+            self.bp_next_btn.set(ui, next_r);
+            ui.fill_rect(prev_r, Color::from_rgba(22, 32, 48, 225));
+            ui.fill_rect(next_r, Color::from_rgba(22, 32, 48, 225));
+            ui.text("上一页")
+                .pos(prev_r.center().x, prev_r.center().y)
+                .anchor(0.5, 0.5)
+                .no_baseline()
+                .size(0.29)
+                .color(WHITE)
+                .draw_using(&BOLD_FONT);
+            ui.text(format!("{}/{}", self.bp_page + 1, total_pages))
+                .pos(-0.66, prev_r.center().y)
+                .anchor(0.5, 0.5)
+                .no_baseline()
+                .size(0.31)
+                .color(Color::from_rgba(182, 206, 236, 240))
+                .draw_using(&PGR_FONT);
+            ui.text("下一页")
+                .pos(next_r.center().x, next_r.center().y)
+                .anchor(0.5, 0.5)
+                .no_baseline()
+                .size(0.29)
+                .color(WHITE)
+                .draw_using(&BOLD_FONT);
+        } else {
+            self.bp_prev_btn.set(ui, Rect::default());
+            self.bp_next_btn.set(ui, Rect::default());
+        }
+
+        let confirm_r = Rect::new(0.18, foot_y, 0.74, 0.086);
+        let sel_item = self
+            .bp_selected_key
+            .as_deref()
+            .and_then(|k| st.pool.iter().find(|p| p.chart_key == k));
+        let can_submit = my_turn
+            && sel_item.is_some_and(|p| p.status_code == 0 && (st.turn_is_pick || !p.tag.eq_ignore_ascii_case("TB")));
+        if can_submit {
+            let p = sel_item.unwrap();
+            self.bp_confirm_rect = confirm_r;
+            let (btn_bg, btn_txt) = if st.turn_is_pick {
+                (
+                    Color::from_rgba(32, 168, 118, 245),
+                    format!("确认选图  [{}] {}", p.tag, p.title),
+                )
+            } else {
+                (
+                    Color::from_rgba(208, 58, 78, 245),
+                    format!("确认禁用  [{}] {}", p.tag, p.title),
+                )
+            };
+            ui.fill_rect(confirm_r, btn_bg);
+            ui.text(btn_txt)
+                .pos(confirm_r.center().x, confirm_r.center().y)
+                .anchor(0.5, 0.5)
+                .no_baseline()
+                .max_width(confirm_r.w - 0.032)
+                .size(0.33)
+                .color(WHITE)
+                .draw_using(&BOLD_FONT);
+        } else {
+            self.bp_confirm_rect = Rect::default();
+            if my_turn {
+                ui.fill_rect(confirm_r, Color::from_rgba(20, 28, 42, 190));
+                ui.text(if st.turn_is_pick { "请选择谱面" } else { "请选择禁用谱面" })
+                    .pos(confirm_r.center().x, confirm_r.center().y)
+                    .anchor(0.5, 0.5)
+                    .no_baseline()
+                    .size(0.31)
+                    .color(Color::from_rgba(148, 168, 196, 215))
+                    .draw_using(&BOLD_FONT);
+            }
+        }
     }
 
     fn render_buttons(&mut self, ui: &mut Ui, s: &mut SharedState) {
@@ -289,7 +748,103 @@ impl Page for HomePage {
         }
         let t = s.t;
         if prpr::mirror::tablet_tournament_mode() {
-            if touch.phase == TouchPhase::Started {
+            let sync_opt = prpr::tournament::get_client_sync_state();
+            let has_pool = sync_opt.as_ref().is_some_and(|st| !st.pool.is_empty());
+
+            // Interactive Ban/Pick touches when Map Pool is active
+            if has_pool {
+                let st = sync_opt.unwrap();
+                if self.bp_prev_btn.touch(touch) && self.bp_page > 0 {
+                    self.bp_page -= 1;
+                    return Ok(true);
+                }
+                let total_pages = st.pool.len().div_ceil(9).max(1);
+                if self.bp_next_btn.touch(touch) && self.bp_page + 1 < total_pages {
+                    self.bp_page += 1;
+                    return Ok(true);
+                }
+                if touch.phase == TouchPhase::Started {
+                    if self.bp_confirm_rect.w > 0.0 && self.bp_confirm_rect.contains(touch.position) && st.is_my_turn() {
+                        if let Some(key) = self.bp_selected_key.take() {
+                            button_hit();
+                            prpr::mirror::send_client_bp_select(key, st.turn_is_pick);
+                            show_message(if st.turn_is_pick { "已提交选图" } else { "已提交禁用" }).ok();
+                        }
+                        return Ok(true);
+                    }
+                    for (key, rect) in &self.bp_card_rects {
+                        if rect.contains(touch.position) {
+                            button_hit();
+                            if let Some(item) = st.pool.iter().find(|p| &p.chart_key == key) {
+                                if st.is_my_turn() && !st.turn_is_pick && item.tag.eq_ignore_ascii_case("TB") {
+                                    show_message("TB 不可禁用").warn();
+                                } else {
+                                    self.bp_selected_key = Some(key.clone());
+                                }
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+
+            // 9-tap exit gesture + hidden 0.75s long-press on title area for manual IP
+            let in_title_zone = if !has_pool {
+                (-0.75..=0.75).contains(&touch.position.x) && (-0.25..=0.06).contains(&touch.position.y)
+            } else {
+                touch.position.x < -0.35 && touch.position.y < -0.36
+            };
+            let in_exit_zone = !has_pool || in_title_zone;
+            match touch.phase {
+                TouchPhase::Started => {
+                    if in_title_zone {
+                        self.tm_title_hold = Some((touch.id, touch.position, t));
+                    }
+                    if in_exit_zone {
+                        if t - self.tournament_last_tap_t > TOURNAMENT_TAP_WINDOW {
+                            self.tournament_tap_count = 0;
+                        }
+                        self.tournament_tap_count += 1;
+                        self.tournament_last_tap_t = t;
+                        if self.tournament_tap_count >= TOURNAMENT_TAP_COUNT {
+                            self.tournament_tap_count = 0;
+                            self.tm_title_hold = None;
+                            let confirmed = Arc::clone(&self.tournament_exit_confirmed);
+                            Dialog::plain("退出赛事模式", "确认退出赛事模式？")
+                                .buttons(vec!["取消".to_string(), "确认退出".to_string()])
+                                .listener(move |_dialog, id| {
+                                    if id == 1 {
+                                        confirmed.store(true, Ordering::SeqCst);
+                                    }
+                                    false
+                                })
+                                .show();
+                        }
+                    }
+                }
+                TouchPhase::Moved => {
+                    if let Some((hid, start_pos, _)) = self.tm_title_hold {
+                        if hid == touch.id && (touch.position - start_pos).length() > 0.06 {
+                            self.tm_title_hold = None;
+                        }
+                    }
+                }
+                TouchPhase::Ended | TouchPhase::Cancelled => {
+                    if self.tm_title_hold.is_some_and(|(hid, _, _)| hid == touch.id) {
+                        self.tm_title_hold = None;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(true);
+        }
+
+        // Normal mode:
+        // - Long-press (>= 0.75s) on the left area opens hidden Manual Server IP input
+        // - 9 rapid taps on the left area enters Tournament Mode
+        match touch.phase {
+            TouchPhase::Started if touch.position.x < -0.05 => {
+                self.normal_left_hold = Some((touch.id, touch.position, t));
                 if t - self.tournament_last_tap_t > TOURNAMENT_TAP_WINDOW {
                     self.tournament_tap_count = 0;
                 }
@@ -297,40 +852,26 @@ impl Page for HomePage {
                 self.tournament_last_tap_t = t;
                 if self.tournament_tap_count >= TOURNAMENT_TAP_COUNT {
                     self.tournament_tap_count = 0;
-                    let confirmed = Arc::clone(&self.tournament_exit_confirmed);
-                    Dialog::plain("退出赛事模式", "确认退出赛事模式并返回普通模式？")
-                        .buttons(vec!["取消".to_string(), "确认退出".to_string()])
-                        .listener(move |_dialog, id| {
-                            if id == 1 {
-                                confirmed.store(true, Ordering::SeqCst);
-                            }
-                            false
-                        })
-                        .show();
+                    self.normal_left_hold = None;
+                    let saved_ip = prpr::mirror::tablet_tournament_host().unwrap_or_default();
+                    prpr::mirror::enter_tablet_tournament_mode(saved_ip);
+                    show_message("已进入赛事模式").ok();
+                    return Ok(true);
                 }
             }
-            return Ok(true);
-        }
-
-        // Normal mode: 9 consecutive taps on the left half enter Tournament Mode
-        if touch.phase == TouchPhase::Started && touch.position.x < 0.0 {
-            if t - self.tournament_last_tap_t > TOURNAMENT_TAP_WINDOW {
-                self.tournament_tap_count = 0;
+            TouchPhase::Moved => {
+                if let Some((hid, start_pos, _)) = self.normal_left_hold {
+                    if hid == touch.id && (touch.position - start_pos).length() > 0.06 {
+                        self.normal_left_hold = None;
+                    }
+                }
             }
-            self.tournament_tap_count += 1;
-            self.tournament_last_tap_t = t;
-            if self.tournament_tap_count >= TOURNAMENT_TAP_COUNT {
-                self.tournament_tap_count = 0;
-                let def_ip = prpr::mirror::tablet_tournament_host().unwrap_or_default();
-                request_input(
-                    "tournament_ip",
-                    InputBox::new()
-                        .title("进入赛事模式")
-                        .prompt("请输入赛事 PC 的局域网 IP 地址")
-                        .default_text(&def_ip),
-                );
-                return Ok(true);
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.normal_left_hold.is_some_and(|(hid, _, _)| hid == touch.id) {
+                    self.normal_left_hold = None;
+                }
             }
+            _ => {}
         }
 
         self.btn_play_3d.touch(touch, t);
@@ -358,14 +899,68 @@ impl Page for HomePage {
             prpr::mirror::exit_tablet_tournament_mode();
             show_message("已退出赛事模式").ok();
         }
+        if prpr::mirror::tablet_tournament_mode() {
+            if let Some((_, _, start_t)) = self.tm_title_hold {
+                if t - start_t >= 0.75 {
+                    self.tm_title_hold = None;
+                    self.tournament_tap_count = 0;
+                    let def_ip = prpr::mirror::tablet_tournament_host().unwrap_or_default();
+                    request_input(
+                        "tournament_ip",
+                        InputBox::new()
+                            .title("赛事主机 IP")
+                            .prompt("留空自动发现")
+                            .default_text(&def_ip),
+                    );
+                }
+            }
+        } else if let Some((_, _, start_t)) = self.normal_left_hold {
+            if t - start_t >= 0.75 {
+                self.normal_left_hold = None;
+                self.tournament_tap_count = 0;
+                let cur = prpr::mirror::get_normal_manual_host().unwrap_or_default();
+                request_input(
+                    "normal_manual_ip",
+                    InputBox::new()
+                        .title("主机 IP")
+                        .prompt("留空自动发现")
+                        .default_text(&cur),
+                );
+            }
+        }
         if let Some((id, text)) = take_input() {
             if id == "tournament_ip" {
-                let ip = text.trim();
+                let ip = text.trim().to_string();
+                if let Ok(root) = dir::root() {
+                    let save_p = std::path::Path::new(&root).join("tournament_manual_ip.txt");
+                    if ip.is_empty() {
+                        let _ = std::fs::remove_file(&save_p);
+                    } else {
+                        let _ = std::fs::write(&save_p, &ip);
+                    }
+                }
+                prpr::mirror::enter_tablet_tournament_mode(ip.clone());
                 if ip.is_empty() {
-                    show_message("IP 地址不能为空").warn();
+                    show_message("已恢复自动发现").ok();
                 } else {
-                    prpr::mirror::enter_tablet_tournament_mode(ip.to_string());
-                    show_message(format!("已进入赛事模式，正在连接 {ip}")).ok();
+                    show_message(format!("主机 IP: {ip}")).ok();
+                }
+            } else if id == "normal_manual_ip" {
+                let ip = text.trim().to_string();
+                if let Ok(root) = dir::root() {
+                    let save_p = std::path::Path::new(&root).join("normal_manual_ip.txt");
+                    if ip.is_empty() {
+                        let _ = std::fs::remove_file(&save_p);
+                    } else {
+                        let _ = std::fs::write(&save_p, &ip);
+                    }
+                }
+                if ip.is_empty() {
+                    prpr::mirror::set_normal_manual_host(None);
+                    show_message("已恢复自动发现").ok();
+                } else {
+                    prpr::mirror::set_normal_manual_host(Some(ip.clone()));
+                    show_message(format!("主机 IP: {ip}")).ok();
                 }
             } else {
                 return_input(id, text);

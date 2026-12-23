@@ -19,11 +19,11 @@ const SPOUT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667); // 60.0
 
 pub const COMP_W: u32 = 3072;
 pub const COMP_H: u32 = 2160;
-pub const PL_W: u32 = 2348;
+pub const PL_W: u32 = 2304;
 pub const PL_H: u32 = 1760;
 pub const PLT_W: u32 = 3072;
 pub const PLT_H: u32 = 400;
-pub const PLM_W: u32 = 724;
+pub const PLM_W: u32 = 768;
 pub const PLM_H: u32 = 1760;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,15 +101,12 @@ pub fn ensure_spout_clock_started() {
 }
 
 pub fn get_topology() -> SpoutTopology {
-    if TOPOLOGY.load(Ordering::Relaxed) == 1 {
-        SpoutTopology::SplitThree
-    } else {
-        SpoutTopology::Composite
-    }
+    let _ = TOPOLOGY.load(Ordering::Relaxed);
+    SpoutTopology::Composite
 }
 
-pub fn set_topology(mode: SpoutTopology) {
-    TOPOLOGY.store(mode as u8, Ordering::SeqCst);
+pub fn set_topology(_mode: SpoutTopology) {
+    TOPOLOGY.store(SpoutTopology::Composite as u8, Ordering::SeqCst);
 }
 
 pub fn is_spout_ready() -> bool {
@@ -1132,34 +1129,34 @@ mod win_spout {
                     GL_NEAREST,
                 );
 
-                // Bottom-Left: PL [0..2348, 400..2160] (hardware 2x->1x downsample + OpenGL->TopDown Y-flip!)
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, self.pl_read_fbo);
-                glBlitFramebuffer(
-                    0,
-                    pl_src_h,
-                    pl_src_w,
-                    0,
-                    0,
-                    PLT_H as i32,
-                    PL_W as i32,
-                    COMP_H as i32,
-                    GL_COLOR_BUFFER_BIT,
-                    GL_LINEAR,
-                );
-
-                // Bottom-Right: PLM [2348..3072, 400..2160]
+                // Bottom-Left: PLM [0..768, 400..2160]
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, self.plm_fbo);
                 glBlitFramebuffer(
                     0,
                     0,
                     PLM_W as i32,
                     PLM_H as i32,
-                    PL_W as i32,
+                    0,
+                    PLT_H as i32,
+                    PLM_W as i32,
+                    COMP_H as i32,
+                    GL_COLOR_BUFFER_BIT,
+                    GL_NEAREST,
+                );
+
+                // Bottom-Right: PL [768..3072, 400..2160] (hardware 2x->1x downsample + OpenGL->TopDown Y-flip!)
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, self.pl_read_fbo);
+                glBlitFramebuffer(
+                    0,
+                    pl_src_h,
+                    pl_src_w,
+                    0,
+                    PLM_W as i32,
                     PLT_H as i32,
                     COMP_W as i32,
                     COMP_H as i32,
                     GL_COLOR_BUFFER_BIT,
-                    GL_NEAREST,
+                    GL_LINEAR,
                 );
 
                 // 5. Publish zero-copy to Spout2!

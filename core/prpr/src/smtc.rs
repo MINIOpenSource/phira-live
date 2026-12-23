@@ -20,6 +20,9 @@ pub fn set_preview_track(_title: String, _artist: String, _album: String, _cover
 pub fn update_progress(_position_sec: f64, _duration_sec: f64, _paused: bool) {}
 
 #[cfg(not(target_os = "windows"))]
+pub fn pause_at_end(_duration_sec: f64) {}
+
+#[cfg(not(target_os = "windows"))]
 pub fn stop() {}
 
 #[cfg(target_os = "windows")]
@@ -65,6 +68,27 @@ mod imp {
 
     static TX: OnceCell<Sender<SmtcCmd>> = OnceCell::new();
     static LAST_PROGRESS: OnceCell<Mutex<(Instant, bool)>> = OnceCell::new();
+    static DEFAULT_COVER: OnceCell<Option<PathBuf>> = OnceCell::new();
+
+    fn default_cover_path() -> Option<PathBuf> {
+        DEFAULT_COVER
+            .get_or_init(|| {
+                for name in ["icon.png", "background.jpg"] {
+                    let disk = PathBuf::from("assets").join(name);
+                    if disk.exists() {
+                        return Some(disk);
+                    }
+                    if let Some(bytes) = crate::embedded_assets::read_asset(name) {
+                        let tmp = std::env::temp_dir().join(format!("phira_live_smtc_{name}"));
+                        if std::fs::write(&tmp, &bytes).is_ok() {
+                            return Some(tmp);
+                        }
+                    }
+                }
+                None
+            })
+            .clone()
+    }
 
     fn secs_to_timespan(s: f64) -> TimeSpan {
         TimeSpan {
@@ -185,6 +209,7 @@ mod imp {
         cover_path: Option<PathBuf>,
         duration_sec: f64,
     ) {
+        let cover = cover_path.filter(|p| p.exists()).or_else(default_cover_path);
         if let Some(cell) = LAST_PROGRESS.get() {
             if let Ok(mut g) = cell.lock() {
                 *g = (Instant::now() - std::time::Duration::from_secs(2), false);
@@ -194,7 +219,7 @@ mod imp {
             title,
             artist,
             album,
-            cover_path,
+            cover_path: cover,
             duration_sec,
             paused: false,
         });
@@ -207,11 +232,7 @@ mod imp {
         cover_path: Option<PathBuf>,
         duration_sec: f64,
     ) {
-        let cover = cover_path.or_else(|| {
-            [PathBuf::from("assets").join("icon.png"), PathBuf::from("assets").join("background.jpg")]
-                .into_iter()
-                .find(|p| p.exists())
-        });
+        let cover = cover_path.filter(|p| p.exists()).or_else(default_cover_path);
         if let Some(cell) = LAST_PROGRESS.get() {
             if let Ok(mut g) = cell.lock() {
                 *g = (Instant::now() - std::time::Duration::from_secs(2), true);
@@ -228,11 +249,7 @@ mod imp {
     }
 
     pub fn set_preview_track(title: String, artist: String, album: String, cover_path: Option<PathBuf>) {
-        let cover = cover_path.or_else(|| {
-            [PathBuf::from("assets").join("icon.png"), PathBuf::from("assets").join("background.jpg")]
-                .into_iter()
-                .find(|p| p.exists())
-        });
+        let cover = cover_path.filter(|p| p.exists()).or_else(default_cover_path);
         let _ = init_worker().send(SmtcCmd::SetTrack {
             title,
             artist,
@@ -244,9 +261,7 @@ mod imp {
     }
 
     pub fn set_placeholder(status: String) {
-        let cover = [PathBuf::from("assets").join("icon.png"), PathBuf::from("assets").join("background.jpg")]
-            .into_iter()
-            .find(|p| p.exists());
+        let cover = default_cover_path();
         let _ = init_worker().send(SmtcCmd::SetTrack {
             title: "Phira Live".to_string(),
             artist: status,
@@ -272,10 +287,24 @@ mod imp {
         });
     }
 
+    pub fn pause_at_end(duration_sec: f64) {
+        let dur = duration_sec.max(1.0);
+        if let Some(cell) = LAST_PROGRESS.get() {
+            if let Ok(mut g) = cell.lock() {
+                *g = (Instant::now(), true);
+            }
+        }
+        let _ = init_worker().send(SmtcCmd::UpdateProgress {
+            position_sec: dur,
+            duration_sec: dur,
+            paused: true,
+        });
+    }
+
     pub fn stop() {
         set_placeholder("正在等待选歌".to_string());
     }
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{set_paused_track, set_placeholder, set_preview_track, set_track, stop, update_progress};
+pub use imp::{pause_at_end, set_paused_track, set_placeholder, set_preview_track, set_track, stop, update_progress};

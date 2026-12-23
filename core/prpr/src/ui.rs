@@ -919,8 +919,8 @@ impl<'a> Ui<'a> {
         } else {
             get_viewport()
         };
-        let target_h = if get_global_ui_render_target().is_some() {
-            self.viewport.3 as f32
+        let target_h = if let Some(rt) = get_global_ui_render_target() {
+            rt.texture.height()
         } else {
             screen_height()
         };

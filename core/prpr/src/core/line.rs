@@ -104,7 +104,7 @@ impl JudgeLineCache {
         res
     }
 
-    pub(crate) fn reset(&mut self, notes: &mut [Note]) {
+    pub(crate) fn reset(&mut self, notes: &[Note]) {
         self.update_order = (0..notes.len() as u32).collect();
         self.above_indices.clear();
         self.below_indices.clear();

@@ -13,7 +13,7 @@ mod loading;
 pub use loading::{BasicPlayer, LoadingScene, SaveFn, UpdateFn, UploadFn};
 
 use crate::{
-    ext::{draw_image, screen_aspect, LocalTask, SafeTexture, ScaleType},
+    ext::{draw_image, screen_aspect, LocalTask, RectExt, SafeTexture, ScaleType},
     judge::Judge,
     time::TimeManager,
     ui::{BillBoard, Dialog, Message, MessageHandle, MessageKind, TextPainter, Ui},
@@ -182,9 +182,391 @@ fn show_inputbox(config: InputBox, backend: &dyn Backend) {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct DesktopInputModal {
+    id: String,
+    title: String,
+    prompt: String,
+    ok_label: String,
+    cancel_label: String,
+    password: bool,
+    text: String,
+    cursor: usize,
+    selected_all: bool,
+    opened_at: std::time::Instant,
+    last_edit_at: std::time::Instant,
+    repeat_key: Option<(KeyCode, std::time::Instant, std::time::Instant)>,
+    card_rect: Rect,
+    input_rect: Rect,
+    ok_btn: crate::ui::RectButton,
+    cancel_btn: crate::ui::RectButton,
+}
+
+#[cfg(target_os = "windows")]
+impl DesktopInputModal {
+    fn new(id: String, config: InputBox<'_>) -> Self {
+        let text = config.default.into_owned();
+        let cursor = text.chars().count();
+        let now = std::time::Instant::now();
+        // Drain any stale buffered chars so opening click/key doesn't leak into the input.
+        while get_char_pressed().is_some() {}
+        Self {
+            id,
+            title: config.title.map(|c| c.into_owned()).unwrap_or_else(|| ttl!("input").into_owned()),
+            prompt: config.prompt.map(|c| c.into_owned()).unwrap_or_default(),
+            ok_label: config.ok_label.map(|c| c.into_owned()).unwrap_or_else(|| ttl!("confirm").into_owned()),
+            cancel_label: config.cancel_label.map(|c| c.into_owned()).unwrap_or_else(|| ttl!("cancel").into_owned()),
+            password: matches!(config.mode, inputbox::InputMode::Password),
+            text,
+            cursor,
+            selected_all: false,
+            opened_at: now,
+            last_edit_at: now,
+            repeat_key: None,
+            card_rect: Rect::default(),
+            input_rect: Rect::default(),
+            ok_btn: crate::ui::RectButton::new(),
+            cancel_btn: crate::ui::RectButton::new(),
+        }
+    }
+
+    fn byte_index_at_char(&self, char_idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.text.len())
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        if self.selected_all {
+            self.text.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+        }
+        let filtered: String = s.chars().filter(|&c| c >= ' ' && c != '\u{7f}').collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let byte_idx = self.byte_index_at_char(self.cursor);
+        self.text.insert_str(byte_idx, &filtered);
+        self.cursor += filtered.chars().count();
+        self.last_edit_at = std::time::Instant::now();
+    }
+
+    fn backspace(&mut self) {
+        if self.selected_all {
+            self.text.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+            self.last_edit_at = std::time::Instant::now();
+            return;
+        }
+        if self.cursor > 0 {
+            let start = self.byte_index_at_char(self.cursor - 1);
+            let end = self.byte_index_at_char(self.cursor);
+            self.text.replace_range(start..end, "");
+            self.cursor -= 1;
+            self.last_edit_at = std::time::Instant::now();
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        if self.selected_all {
+            self.text.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+            self.last_edit_at = std::time::Instant::now();
+            return;
+        }
+        let total = self.text.chars().count();
+        if self.cursor < total {
+            let start = self.byte_index_at_char(self.cursor);
+            let end = self.byte_index_at_char(self.cursor + 1);
+            self.text.replace_range(start..end, "");
+            self.last_edit_at = std::time::Instant::now();
+        }
+    }
+
+    fn move_left(&mut self) {
+        if self.selected_all {
+            self.cursor = 0;
+            self.selected_all = false;
+        } else if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+        self.last_edit_at = std::time::Instant::now();
+    }
+
+    fn move_right(&mut self) {
+        let total = self.text.chars().count();
+        if self.selected_all {
+            self.cursor = total;
+            self.selected_all = false;
+        } else if self.cursor < total {
+            self.cursor += 1;
+        }
+        self.last_edit_at = std::time::Instant::now();
+    }
+
+    /// Returns `Some(true)` on confirm, `Some(false)` on cancel, `None` while still open.
+    fn update_keys(&mut self) -> Option<bool> {
+        let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+        if is_key_pressed(KeyCode::Escape) {
+            return Some(false);
+        }
+        if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+            return Some(true);
+        }
+        if ctrl && is_key_pressed(KeyCode::A) {
+            self.selected_all = !self.text.is_empty();
+            self.cursor = self.text.chars().count();
+            self.last_edit_at = std::time::Instant::now();
+        }
+        if ctrl && is_key_pressed(KeyCode::C) && !self.password {
+            crate::mirror::copy_text_to_clipboard(&self.text);
+        }
+        if ctrl && is_key_pressed(KeyCode::X) {
+            if !self.password {
+                crate::mirror::copy_text_to_clipboard(&self.text);
+            }
+            self.text.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+            self.last_edit_at = std::time::Instant::now();
+        }
+        if ctrl && is_key_pressed(KeyCode::V) {
+            if let Some(clip) = crate::mirror::read_text_from_clipboard() {
+                self.insert_str(&clip);
+            }
+        }
+        if is_key_pressed(KeyCode::Home) {
+            self.cursor = 0;
+            self.selected_all = false;
+            self.last_edit_at = std::time::Instant::now();
+        }
+        if is_key_pressed(KeyCode::End) {
+            self.cursor = self.text.chars().count();
+            self.selected_all = false;
+            self.last_edit_at = std::time::Instant::now();
+        }
+
+        // Repeatable editing/navigation keys
+        let repeat_candidates = [KeyCode::Backspace, KeyCode::Delete, KeyCode::Left, KeyCode::Right];
+        let now = std::time::Instant::now();
+        let mut fired_key: Option<KeyCode> = None;
+        for key in repeat_candidates {
+            if is_key_pressed(key) {
+                self.repeat_key = Some((key, now, now));
+                fired_key = Some(key);
+                break;
+            }
+        }
+        if fired_key.is_none() {
+            if let Some((key, first_at, last_at)) = self.repeat_key {
+                if is_key_down(key) {
+                    if now.duration_since(first_at) >= std::time::Duration::from_millis(360)
+                        && now.duration_since(last_at) >= std::time::Duration::from_millis(35)
+                    {
+                        self.repeat_key = Some((key, first_at, now));
+                        fired_key = Some(key);
+                    }
+                } else {
+                    self.repeat_key = None;
+                }
+            }
+        }
+        match fired_key {
+            Some(KeyCode::Backspace) => self.backspace(),
+            Some(KeyCode::Delete) => self.delete_forward(),
+            Some(KeyCode::Left) => self.move_left(),
+            Some(KeyCode::Right) => self.move_right(),
+            _ => {}
+        }
+
+        // Consume typed Unicode / IME characters (skip when Ctrl shortcut is held)
+        while let Some(ch) = get_char_pressed() {
+            if ctrl {
+                continue;
+            }
+            if ch >= ' ' && ch != '\u{7f}' {
+                let mut buf = [0u8; 4];
+                self.insert_str(ch.encode_utf8(&mut buf));
+            }
+        }
+        None
+    }
+
+    fn touch(&mut self, touch: &Touch) -> Option<bool> {
+        if self.ok_btn.touch(touch) {
+            return Some(true);
+        }
+        if self.cancel_btn.touch(touch) {
+            return Some(false);
+        }
+        if touch.phase == TouchPhase::Started {
+            if self.input_rect.contains(touch.position) {
+                self.selected_all = false;
+                self.cursor = self.text.chars().count();
+                self.last_edit_at = std::time::Instant::now();
+            } else if self.card_rect.w > 0.0 && !self.card_rect.contains(touch.position) {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    fn render(&mut self, ui: &mut Ui) {
+        let top = ui.top;
+        draw_rectangle(-1.0, -top, 2.0, top * 2.0, Color::new(0.0, 0.0, 0.0, 0.58));
+
+        let card_w = 1.18_f32.min(1.88);
+        let has_prompt = !self.prompt.is_empty() && self.prompt != self.title;
+        let card_h = if has_prompt { 0.62 } else { 0.54 };
+        let card = Rect::new(-card_w * 0.5, -card_h * 0.5, card_w, card_h);
+        self.card_rect = card;
+
+        ui.fill_path(&card.rounded(0.025), Color::new(0.08, 0.10, 0.14, 0.97));
+        ui.stroke_path(&card.rounded(0.025), 0.004, Color::new(0.28, 0.62, 0.92, 0.45));
+
+        let pad_x = 0.065;
+        let mut y = card.y + 0.055;
+        ui.text(&self.title)
+            .pos(card.x + pad_x, y)
+            .size(0.62)
+            .color(WHITE)
+            .draw();
+        y += 0.085;
+
+        if has_prompt {
+            ui.text(&self.prompt)
+                .pos(card.x + pad_x, y)
+                .size(0.42)
+                .max_width(card.w - pad_x * 2.0)
+                .color(Color::new(0.72, 0.78, 0.86, 0.92))
+                .draw();
+            y += 0.075;
+        }
+
+        let input_r = Rect::new(card.x + pad_x, y, card.w - pad_x * 2.0, 0.125);
+        self.input_rect = input_r;
+        ui.fill_path(&input_r.rounded(0.018), Color::new(0.045, 0.06, 0.09, 1.0));
+        ui.stroke_path(&input_r.rounded(0.018), 0.004, Color::new(0.25, 0.76, 1.0, 0.92));
+
+        let display_text: String = if self.password {
+            "•".repeat(self.text.chars().count())
+        } else {
+            self.text.clone()
+        };
+        let text_pad = 0.028;
+        let inner_w = (input_r.w - text_pad * 2.0).max(0.1);
+        let font_sz = 0.54;
+
+        let prefix_display: String = display_text.chars().take(self.cursor).collect();
+        let full_w = ui.text(&display_text).size(font_sz).measure().w;
+        let cursor_w = ui.text(&prefix_display).size(font_sz).measure().w;
+        let scroll_x = if cursor_w > inner_w {
+            cursor_w - inner_w
+        } else if full_w > inner_w && cursor_w < full_w - inner_w {
+            0.0
+        } else {
+            (full_w - inner_w).max(0.0).min((cursor_w - inner_w * 0.5).max(0.0))
+        };
+
+        let clip_r = Rect::new(input_r.x + text_pad * 0.5, input_r.y + 0.008, input_r.w - text_pad, input_r.h - 0.016);
+        ui.scissor(clip_r, |ui| {
+            let text_x = input_r.x + text_pad - scroll_x;
+            let text_cy = input_r.center().y;
+            if self.selected_all && !display_text.is_empty() {
+                let sel_w = full_w.min(inner_w + scroll_x);
+                draw_rectangle(
+                    text_x,
+                    input_r.y + 0.022,
+                    sel_w,
+                    input_r.h - 0.044,
+                    Color::new(0.20, 0.52, 0.88, 0.55),
+                );
+            }
+            ui.text(&display_text)
+                .pos(text_x, text_cy)
+                .anchor(0.0, 0.5)
+                .size(font_sz)
+                .color(WHITE)
+                .draw();
+
+            let blink_ms = self.last_edit_at.elapsed().as_millis();
+            if blink_ms < 500 || ((blink_ms / 500) % 2 == 0) {
+                let caret_x = text_x + cursor_w;
+                draw_rectangle(
+                    caret_x,
+                    input_r.y + 0.024,
+                    0.005,
+                    input_r.h - 0.048,
+                    Color::new(0.45, 0.88, 1.0, 1.0),
+                );
+            }
+        });
+
+        let hint_y = input_r.bottom() + 0.032;
+        ui.text("Enter 确认  ·  Esc 取消  ·  Ctrl+V 粘贴")
+            .pos(card.x + pad_x, hint_y)
+            .size(0.32)
+            .color(Color::new(0.55, 0.62, 0.72, 0.82))
+            .draw();
+
+        let btn_h = 0.095;
+        let btn_w = 0.24;
+        let btn_y = card.bottom() - btn_h - 0.045;
+        let ok_r = Rect::new(card.right() - pad_x - btn_w, btn_y, btn_w, btn_h);
+        let cancel_r = Rect::new(ok_r.x - 0.035 - btn_w, btn_y, btn_w, btn_h);
+
+        self.ok_btn.set(ui, ok_r);
+        let ok_col = if self.ok_btn.touching() {
+            Color::new(0.22, 0.62, 0.96, 1.0)
+        } else {
+            Color::new(0.16, 0.52, 0.88, 1.0)
+        };
+        ui.fill_path(&ok_r.rounded(0.016), ok_col);
+        ui.text(&self.ok_label)
+            .pos(ok_r.center().x, ok_r.center().y)
+            .anchor(0.5, 0.5)
+            .size(0.46)
+            .color(WHITE)
+            .draw();
+
+        self.cancel_btn.set(ui, cancel_r);
+        let cancel_col = if self.cancel_btn.touching() {
+            Color::new(0.24, 0.28, 0.36, 1.0)
+        } else {
+            Color::new(0.18, 0.21, 0.27, 1.0)
+        };
+        ui.fill_path(&cancel_r.rounded(0.016), cancel_col);
+        ui.text(&self.cancel_label)
+            .pos(cancel_r.center().x, cancel_r.center().y)
+            .anchor(0.5, 0.5)
+            .size(0.46)
+            .color(Color::new(0.84, 0.88, 0.94, 1.0))
+            .draw();
+        let _ = self.opened_at;
+    }
+}
+
+#[cfg(target_os = "windows")]
+static DESKTOP_INPUT: Mutex<Option<DesktopInputModal>> = Mutex::new(None);
+
+#[cfg(target_os = "windows")]
+fn finish_desktop_input(modal: DesktopInputModal, confirmed: bool) {
+    if confirmed {
+        INPUT_TEXT.lock().unwrap().1 = Some(modal.text);
+    } else {
+        *INPUT_CANCELLED.lock().unwrap() = Some(modal.id);
+    }
+}
+
 #[inline]
 pub fn request_input(id: impl Into<String>, mut config: InputBox) {
-    *INPUT_TEXT.lock().unwrap() = (Some(id.into()), None);
+    let id = id.into();
+    *INPUT_TEXT.lock().unwrap() = (Some(id.clone()), None);
     *INPUT_CANCELLED.lock().unwrap() = None;
     if config.title.is_none() {
         config = config.title(ttl!("input"));
@@ -198,6 +580,11 @@ pub fn request_input(id: impl Into<String>, mut config: InputBox) {
     if config.ok_label.is_none() {
         config = config.ok_label(ttl!("confirm"));
     }
+    #[cfg(target_os = "windows")]
+    {
+        *DESKTOP_INPUT.lock().unwrap() = Some(DesktopInputModal::new(id, config));
+    }
+    #[cfg(not(target_os = "windows"))]
     show_inputbox(config, &*default_backend());
 }
 
@@ -493,6 +880,35 @@ impl Main {
             Judge::get_touches()
         };
         touches.iter_mut().for_each(f);
+        #[cfg(target_os = "windows")]
+        {
+            let mut finished: Option<(DesktopInputModal, bool)> = None;
+            let mut active = false;
+            if let Ok(mut guard) = DESKTOP_INPUT.lock() {
+                if let Some(modal) = guard.as_mut() {
+                    active = true;
+                    for touch in &touches {
+                        if let Some(ok) = modal.touch(touch) {
+                            finished = guard.take().map(|m| (m, ok));
+                            break;
+                        }
+                    }
+                    if finished.is_none() {
+                        if let Some(modal) = guard.as_mut() {
+                            if let Some(ok) = modal.update_keys() {
+                                finished = guard.take().map(|m| (m, ok));
+                            }
+                        }
+                    }
+                }
+            }
+            if active {
+                touches.clear();
+            }
+            if let Some((modal, ok)) = finished {
+                finish_desktop_input(modal, ok);
+            }
+        }
         if !(touches.is_empty() || FULL_LOADING.with(|it| it.borrow().is_some())) {
             let now = self.tm.now();
             let delta = (now - self.last_update_time) / touches.len() as f64;
@@ -570,6 +986,12 @@ impl Main {
                     dialog.render(&mut ui, self.tm.now() as _);
                 }
             });
+            #[cfg(target_os = "windows")]
+            if let Ok(mut guard) = DESKTOP_INPUT.lock() {
+                if let Some(modal) = guard.as_mut() {
+                    modal.render(&mut ui);
+                }
+            }
             let remove = FULL_LOADING.with(|it| {
                 if let Some(loading) = it.borrow_mut().as_mut() {
                     if Arc::strong_count(&loading.keep_alive) > 1 {
@@ -626,6 +1048,10 @@ impl Main {
         // closures captured their state, so drop it instead of letting it
         // overlay the crash scene and swallow its touches.
         DIALOG.with(|it| *it.borrow_mut() = None);
+        #[cfg(target_os = "windows")]
+        if let Ok(mut guard) = DESKTOP_INPUT.lock() {
+            *guard = None;
+        }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = scene.enter(&mut self.tm, None);
         }));

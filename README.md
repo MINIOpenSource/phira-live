@@ -33,7 +33,7 @@
 
 ## 开发与构建
 
-参见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+参见 [DEVELOPMENT.md](DEVELOPMENT.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 协议与声明
 

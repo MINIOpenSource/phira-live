@@ -245,31 +245,28 @@ fn build_snapshot() -> WebLiveSnapshot {
 }
 
 fn load_cover_bytes() -> Option<(Vec<u8>, &'static str)> {
-    let path = state()
+    let path_opt = state()
         .lock()
         .ok()
         .and_then(|g| g.cover_path.clone())
-        .or_else(crate::mirror::get_preview_cover_path)
-        .or_else(|| {
-            [
-                PathBuf::from("assets").join("background.jpg"),
-                PathBuf::from("background.jpg"),
-            ]
-            .into_iter()
-            .find(|p| p.exists())
-        })?;
-    let bytes = std::fs::read(&path).ok()?;
-    let mime = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        _ => "image/jpeg",
-    };
-    Some((bytes, mime))
+        .or_else(crate::mirror::get_preview_cover_path);
+    if let Some(path) = path_opt {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let mime = match path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("png") => "image/png",
+                Some("webp") => "image/webp",
+                _ => "image/jpeg",
+            };
+            return Some((bytes, mime));
+        }
+    }
+    let bytes = crate::embedded_assets::read_asset("background.jpg")?;
+    Some((bytes, "image/jpeg"))
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos", target_arch = "wasm32"))]
@@ -409,23 +406,127 @@ fn guess_mime(path: &str) -> &'static str {
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos", target_arch = "wasm32")))]
 async fn handle_client(mut stream: tokio::net::TcpStream) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf).await else {
-        return;
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let Ok(n) = stream.read(&mut chunk).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw.len() > 32 * 1024 {
+            return;
+        }
     };
-    if n == 0 {
-        return;
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let full_path = req
+
+    let req_head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut first_line_parts = req_head.lines().next().unwrap_or("").split_whitespace();
+    let method = first_line_parts.next().unwrap_or("GET");
+    let full_path = first_line_parts.next().unwrap_or("/");
+    let content_len: usize = req_head
         .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("/");
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(1024 * 1024);
+
+    while raw.len() < header_end + content_len {
+        let Ok(n) = stream.read(&mut chunk).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let body_bytes = &raw[header_end..raw.len().min(header_end + content_len)];
+
     let mut parts = full_path.splitn(2, '?');
     let raw_clean_path = parts.next().unwrap_or("/");
     let clean_path = raw_clean_path.strip_prefix("/assets").unwrap_or(raw_clean_path);
     let query = parts.next().unwrap_or("");
+
+    if method == "OPTIONS" && clean_path.starts_with("/api/live/") {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        let _ = stream.flush().await;
+        return;
+    }
+
+    match (method, clean_path) {
+        ("POST", "/api/live/event") => {
+            let parsed: Result<Vec<crate::meta_window::LiveEvent>, _> =
+                if let Ok(single) = serde_json::from_slice::<crate::meta_window::LiveEvent>(body_bytes) {
+                    Ok(vec![single])
+                } else {
+                    serde_json::from_slice::<Vec<crate::meta_window::LiveEvent>>(body_bytes)
+                };
+            match parsed {
+                Ok(events) => {
+                    let accepted = events.len();
+                    let mut queued = 0usize;
+                    for ev in events {
+                        if crate::meta_window::ingest_live_event(ev) {
+                            queued += 1;
+                        }
+                    }
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "accepted": accepted,
+                        "queued": queued,
+                    })
+                    .to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                Err(err) => {
+                    let resp = serde_json::json!({ "ok": false, "error": err.to_string() }).to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+            let _ = stream.flush().await;
+            return;
+        }
+        ("GET", "/api/live/queue") => {
+            let items: Vec<serde_json::Value> = crate::meta_window::list_queue_items()
+                .into_iter()
+                .map(|(tag, title)| serde_json::json!({ "tag": tag, "title": title }))
+                .collect();
+            let resp = serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string());
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                resp.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes()).await;
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            return;
+        }
+        _ => {}
+    }
 
     match clean_path {
         "/" | "/index.html" => {
@@ -619,26 +720,33 @@ async fn handle_client(mut stream: tokio::net::TcpStream) {
                     }
                 }
             }
-            // Serve static Phira assets (fonts, respack, icons, etc.) from assets/
+            // Serve static Phira assets (fonts, respack, icons, etc.) from embedded pack or assets/
             let rel = clean_path
                 .strip_prefix("/assets/")
                 .or_else(|| clean_path.strip_prefix('/'))
                 .unwrap_or("");
             if !rel.is_empty() {
-                if let Some(root) = resolve_assets_root() {
-                    if let Some(file_path) = safe_join(&root, rel) {
-                        if let Ok(bytes) = tokio::fs::read(&file_path).await {
-                            let mime = guess_mime(rel);
-                            let hdr = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n",
-                                bytes.len()
-                            );
-                            let _ = stream.write_all(hdr.as_bytes()).await;
-                            let _ = stream.write_all(&bytes).await;
-                            let _ = stream.flush().await;
-                            return;
-                        }
+                let decoded = percent_decode(rel);
+                let disk_bytes = resolve_assets_root()
+                    .and_then(|root| safe_join(&root, rel))
+                    .and_then(|p| std::fs::read(p).ok());
+                let bytes_opt = disk_bytes.or_else(|| {
+                    if decoded.contains("..") {
+                        None
+                    } else {
+                        crate::embedded_assets::read_asset(&decoded)
                     }
+                });
+                if let Some(bytes) = bytes_opt {
+                    let mime = guess_mime(rel);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&bytes).await;
+                    let _ = stream.flush().await;
+                    return;
                 }
             }
             let _ = stream

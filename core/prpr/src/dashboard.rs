@@ -9,27 +9,34 @@ use crate::{
     core::{BOLD_FONT, PGR_FONT},
     ext::ScaleType,
     mirror::{
-        copy_text_to_clipboard, get_active_hub_slot, get_connected_peer, get_host_audio_prefs,
-        get_host_tournament_chart_name, get_local_lan_ip, get_peer_status, get_peer_status_tag,
-        get_valid_lan_ips, host_audio_offload, host_shader_offload, host_tournament_abort_match,
-        host_tournament_is_paused, host_tournament_judge_mode, host_tournament_mode,
-        host_tournament_select_chart_from_zip, host_tournament_start_all,
-        host_tournament_toggle_pause, is_in_game_scene, list_hub_clients,
-        list_output_audio_devices, push_director_toast, read_text_from_clipboard,
-        request_open_offline_render, reset_tournament_total_scores, set_active_hub_slot,
-        set_host_audio_prefs, set_host_tournament_judge_mode, set_host_tournament_mode,
-        toggle_host_audio_offload, toggle_host_shader_offload, ToastKind,
+        copy_text_to_clipboard, cycle_hub_client_slot, cycle_hub_client_team, get_active_hub_slot,
+        get_connected_peer, get_host_audio_prefs, get_host_tournament_chart_name, get_local_lan_ip,
+        get_peer_status, get_peer_status_tag, get_valid_lan_ips, host_audio_offload,
+        host_shader_enabled, host_tournament_abort_match, host_tournament_dispatch_pool_key,
+        host_tournament_import_pool_zips, host_tournament_is_paused, host_tournament_judge_mode,
+        host_tournament_mode, host_tournament_remake_round, host_tournament_select_chart_from_zip,
+        host_tournament_start_all, host_tournament_toggle_pause, hub_broadcast_tournament_sync,
+        is_in_game_scene, list_hub_clients, list_output_audio_devices, push_director_toast,
+        read_text_from_clipboard, request_open_offline_render, resolve_tournament_view_slots,
+        reset_tournament_total_scores, set_active_hub_slot, set_host_audio_prefs,
+        set_host_tournament_judge_mode, set_host_tournament_mode, set_hub_client_name,
+        toggle_host_audio_offload, toggle_host_shader_enabled, ToastKind,
     },
-    scene::{BILLBOARD, DIALOG},
+    scene::DIALOG,
     spout_out::{
-        get_spout_fps, get_status_label, get_topology, is_spout_ready, set_topology,
-        SpoutTopology, COMP_H, COMP_W, PL_W, PLT_H,
+        get_spout_fps, get_status_label, is_spout_ready, COMP_H, COMP_W, PLM_W, PLT_H, PL_W,
+    },
+    tournament::{
+        adjust_series_wins, assign_bp_turn, clear_bp_turn, clear_pool, get_dual_slots,
+        get_match_summary, list_pool, remove_pool_item, reset_pool_statuses, reset_series_scores,
+        set_dual_slots, set_pool_item_status_manual, set_pool_item_tag, set_team_names,
+        set_tournament_format, set_view_mode, start_standard_bp, team_label,
+        toggle_auto_dispatch_pick, PoolItemStatus, TournamentFormat, TournamentViewMode,
     },
     ui::{TextPainter, Ui},
 };
 use macroquad::prelude::*;
 use std::{
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -45,6 +52,27 @@ const CAPTION_TOTAL_W: f32 = CAPTION_BTN_W * 3.0; // 138px
 enum NormalDockTab {
     Control,
     Queue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TournamentDockTab {
+    Roster,
+    MatchView,
+    PoolBp,
+}
+
+#[derive(Clone)]
+enum PldEditTarget {
+    PlayerName { client_id: String, seat: char },
+    TeamName { team: u8 },
+    PoolTag { chart_key: String },
+}
+
+struct PldEditModal {
+    title: String,
+    value: String,
+    max_chars: usize,
+    target: PldEditTarget,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,13 +92,19 @@ pub struct PhiraLiveDashboard {
     last_ip_refresh: Instant,
     audio_devices: Vec<String>,
     picking_chart: Arc<AtomicBool>,
+    importing_pool: Arc<AtomicBool>,
     normal_tab: NormalDockTab,
+    tournament_tab: TournamentDockTab,
+    roster_scroll: usize,
+    pool_scroll: usize,
+    edit_modal: Option<PldEditModal>,
     queue_input_tag: String,
     queue_input_title: String,
     queue_focus: QueueInputFocus,
     queue_scroll: usize,
     saved_music_vol: f32,
     saved_sfx_vol: f32,
+    toasts: Vec<(String, ToastKind, Instant)>,
 }
 
 impl Default for PhiraLiveDashboard {
@@ -105,17 +139,102 @@ impl PhiraLiveDashboard {
             last_ip_refresh: Instant::now(),
             audio_devices,
             picking_chart: Arc::new(AtomicBool::new(false)),
+            importing_pool: Arc::new(AtomicBool::new(false)),
             normal_tab: NormalDockTab::Control,
+            tournament_tab: TournamentDockTab::Roster,
+            roster_scroll: 0,
+            pool_scroll: 0,
+            edit_modal: None,
             queue_input_tag: String::new(),
             queue_input_title: String::new(),
             queue_focus: QueueInputFocus::None,
             queue_scroll: 0,
             saved_music_vol: 1.0,
             saved_sfx_vol: 1.0,
+            toasts: Vec::new(),
+        }
+    }
+
+    fn poll_edit_modal_input(&mut self) {
+        let Some(modal) = self.edit_modal.as_mut() else {
+            return;
+        };
+        let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+        if is_key_pressed(KeyCode::Escape) {
+            self.edit_modal = None;
+            while get_char_pressed().is_some() {}
+            return;
+        }
+        if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+            self.commit_edit_modal();
+            while get_char_pressed().is_some() {}
+            return;
+        }
+        if ctrl && is_key_pressed(KeyCode::V) {
+            if let Some(clip) = read_text_from_clipboard() {
+                for ch in clip.chars().filter(|c| !c.is_control()) {
+                    if modal.value.chars().count() < modal.max_chars {
+                        modal.value.push(ch);
+                    }
+                }
+            }
+            while get_char_pressed().is_some() {}
+            return;
+        }
+        if ctrl && is_key_pressed(KeyCode::U) {
+            modal.value.clear();
+            while get_char_pressed().is_some() {}
+            return;
+        }
+        if is_key_pressed(KeyCode::Backspace) {
+            modal.value.pop();
+        }
+        while let Some(ch) = get_char_pressed() {
+            if ch.is_control() {
+                continue;
+            }
+            if modal.value.chars().count() < modal.max_chars {
+                modal.value.push(ch);
+            }
+        }
+    }
+
+    fn commit_edit_modal(&mut self) {
+        let Some(modal) = self.edit_modal.take() else {
+            return;
+        };
+        let val = modal.value.trim().to_string();
+        match modal.target {
+            PldEditTarget::PlayerName { client_id, seat } => {
+                set_hub_client_name(&client_id, val.clone());
+                if val.is_empty() {
+                    push_director_toast(format!("已清除席位 {seat} 选手名绑定"), ToastKind::Info);
+                } else {
+                    push_director_toast(format!("已绑定席位 {seat}: {val}"), ToastKind::Ok);
+                }
+            }
+            PldEditTarget::TeamName { team } => {
+                if team == 1 {
+                    set_team_names(Some(val.clone()), None);
+                } else {
+                    set_team_names(None, Some(val.clone()));
+                }
+                hub_broadcast_tournament_sync();
+                push_director_toast("已更新阵营名称", ToastKind::Ok);
+            }
+            PldEditTarget::PoolTag { chart_key } => {
+                if set_pool_item_tag(&chart_key, val.clone()) {
+                    hub_broadcast_tournament_sync();
+                    push_director_toast(format!("已更新图池标签: {}", val.to_ascii_uppercase()), ToastKind::Ok);
+                }
+            }
         }
     }
 
     fn poll_queue_text_input(&mut self) {
+        if self.edit_modal.is_some() {
+            return;
+        }
         if self.queue_focus == QueueInputFocus::None {
             // Drain stray character events so switching focus later doesn't dump stale chars
             while get_char_pressed().is_some() {}
@@ -346,7 +465,8 @@ impl PhiraLiveDashboard {
         let lh = win_h / dpi;
         let (mx_p, my_p) = mouse_position();
         let (mx, my) = (mx_p / dpi, my_p / dpi);
-        let dialog_open = DIALOG.with(|d| d.borrow().is_some());
+        self.poll_edit_modal_input();
+        let dialog_open = DIALOG.with(|d| d.borrow().is_some()) || self.edit_modal.is_some();
         let clicked = is_mouse_button_pressed(MouseButton::Left);
 
         set_default_camera();
@@ -401,12 +521,114 @@ impl PhiraLiveDashboard {
         ui.fill_rect(ctx.rect(0.0, 0.0, p1, lh), rim);
         ui.fill_rect(ctx.rect(lw - p1, 0.0, p1, lh), rim);
 
-        // 4. Director Toasts & Modal Error Dialogs (rendered on PLD, NEVER leaked to OBS!)
-        BILLBOARD.with(|it| {
-            let mut guard = it.borrow_mut();
-            let t = guard.1.now() as f32;
-            guard.0.render(&mut ui, t);
-        });
+        // 4. PLD-local Edit Modal (never rendered into Spout2 OBS canvas)
+        if self.edit_modal.is_some() {
+            let m_ctx = LayoutCtx {
+                clicked,
+                ..ctx
+            };
+            ui.fill_rect(m_ctx.rect(0.0, TITLEBAR_H, lw, (lh - TITLEBAR_H).max(1.0)), Color::from_rgba(4, 7, 14, 178));
+            let mw = 360.0f32.min(lw - 32.0);
+            let mh = 148.0f32;
+            let mx0 = (lw - mw) * 0.5;
+            let my0 = (lh - mh) * 0.5;
+            m_ctx.draw_card(&mut ui, mx0, my0, mw, mh, Color::from_rgba(10, 16, 28, 246), Color::from_rgba(92, 212, 255, 168));
+            ui.fill_rect(m_ctx.rect(mx0, my0, mw, 3.0), Color::from_rgba(78, 214, 255, 245));
+
+            let (title_txt, cur_val) = {
+                let m = self.edit_modal.as_ref().unwrap();
+                (m.title.clone(), m.value.clone())
+            };
+            ui.text(&title_txt)
+                .pos(m_ctx.ux(mx0 + 16.0), m_ctx.uy(my0 + 24.0))
+                .anchor(0.0, 0.5)
+                .no_baseline()
+                .size(m_ctx.tsz(13.5))
+                .color(WHITE)
+                .draw_using(&BOLD_FONT);
+
+            let ib_x = mx0 + 16.0;
+            let ib_y = my0 + 46.0;
+            let ib_w = mw - 32.0;
+            let ib_h = 34.0;
+            m_ctx.draw_card(&mut ui, ib_x, ib_y, ib_w, ib_h, Color::from_rgba(6, 10, 18, 235), Color::from_rgba(98, 214, 255, 195));
+            let blink = ((get_time() * 2.2) as i64) % 2 == 0;
+            let disp = if blink { format!("{cur_val}|") } else { cur_val };
+            ui.text(disp)
+                .pos(m_ctx.ux(ib_x + 10.0), m_ctx.uy(ib_y + ib_h * 0.5))
+                .anchor(0.0, 0.5)
+                .no_baseline()
+                .max_width(m_ctx.us(ib_w - 20.0))
+                .size(m_ctx.tsz(13.0))
+                .color(WHITE)
+                .draw();
+
+            let by = my0 + mh - 42.0;
+            let bw = (ib_w - 16.0) / 3.0;
+            if m_ctx.draw_button(&mut ui, ib_x, by, bw, 28.0, "清空", false, false, 12.0) {
+                if let Some(m) = self.edit_modal.as_mut() {
+                    m.value.clear();
+                }
+            }
+            if m_ctx.draw_button(&mut ui, ib_x + bw + 8.0, by, bw, 28.0, "取消", false, false, 12.0) {
+                self.edit_modal = None;
+            }
+            if m_ctx.draw_button(&mut ui, ib_x + (bw + 8.0) * 2.0, by, bw, 28.0, "保存", false, true, 12.0) {
+                self.commit_edit_modal();
+            }
+        }
+
+        // 5. Compact Bottom-Left Director Toasts & Modal Error Dialogs (NEVER leaked to OBS!)
+        for (msg, kind) in crate::mirror::drain_director_toasts() {
+            self.toasts.push((msg, kind, Instant::now()));
+            if self.toasts.len() > 6 {
+                self.toasts.remove(0);
+            }
+        }
+        self.toasts
+            .retain(|(_, _, created)| created.elapsed().as_secs_f32() < 3.0);
+        if !self.toasts.is_empty() {
+            let max_w = (lw * 0.44).clamp(220.0, 440.0);
+            let toast_h = 28.0;
+            let gap = 6.0;
+            let base_x = 14.0;
+            let mut cur_y = lh - 14.0 - toast_h;
+            for (msg, kind, created) in self.toasts.iter().rev().take(4) {
+                let age = created.elapsed().as_secs_f32();
+                let alpha = if age < 0.14 {
+                    age / 0.14
+                } else if age > 2.55 {
+                    ((3.0 - age) / 0.45).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let (ar, ag, ab) = match kind {
+                    ToastKind::Ok => (74, 222, 128),
+                    ToastKind::Warn => (251, 191, 36),
+                    ToastKind::Info => (86, 204, 255),
+                };
+                let measured = ui.text(msg).size(ctx.tsz(12.0)).measure_using(&BOLD_FONT);
+                let text_lw = (measured.w * ctx.win_w * 0.5) / ctx.dpi;
+                let w = (text_lw + 26.0).clamp(120.0, max_w);
+                let bg_a = (224.0 * alpha).round() as u8;
+                let rim_a = (78.0 * alpha).round() as u8;
+                let bar_a = (245.0 * alpha).round() as u8;
+                let txt_a = (248.0 * alpha).round() as u8;
+                ui.fill_rect(ctx.rect(base_x, cur_y, w, toast_h), Color::from_rgba(10, 15, 25, bg_a));
+                ctx.stroke_box(&mut ui, base_x, cur_y, w, toast_h, 1.0, Color::from_rgba(ar, ag, ab, rim_a));
+                ui.fill_rect(ctx.rect(base_x, cur_y, 3.0, toast_h), Color::from_rgba(ar, ag, ab, bar_a));
+                let cy = cur_y + toast_h * 0.5;
+                ui.text(msg)
+                    .pos(ctx.ux(base_x + 11.0), ctx.uy(cy))
+                    .anchor(0.0, 0.5)
+                    .no_baseline()
+                    .max_width(ctx.us((w - 18.0).max(40.0)))
+                    .size(ctx.tsz(12.0))
+                    .color(Color::from_rgba(236, 244, 254, txt_a))
+                    .draw_using(&BOLD_FONT);
+                cur_y -= toast_h + gap;
+            }
+        }
         DIALOG.with(|it| {
             if let Some(dialog) = it.borrow_mut().as_mut() {
                 dialog.render(&mut ui, get_time() as f32);
@@ -641,12 +863,8 @@ impl PhiraLiveDashboard {
             self.show_guides = !self.show_guides;
         }
         if ctx.draw_button(ui, copy_x, by, btn_copy_w, btn_h, "复制源名", false, false, 12.0) {
-            let names = match get_topology() {
-                SpoutTopology::Composite => "PhiraLive",
-                SpoutTopology::SplitThree => "PhiraLive-PL, PhiraLive-PLT, PhiraLive-PLM",
-            };
-            copy_text_to_clipboard(names);
-            push_director_toast(format!("已复制 Spout2 源名: {names}"), ToastKind::Ok);
+            copy_text_to_clipboard("PhiraLive");
+            push_director_toast("已复制 Spout2 源名: PhiraLive", ToastKind::Ok);
         }
 
         // Aspect-locked 3072:2160 (64:45) live broadcast monitor viewport
@@ -677,7 +895,7 @@ impl PhiraLiveDashboard {
         ctx.stroke_box(ui, vx, vy, vw, vh, 1.0, Color::from_rgba(255, 255, 255, 42));
 
         let seam_y = vy + vh * (PLT_H as f32 / COMP_H as f32);
-        let seam_x = vx + vw * (PL_W as f32 / COMP_W as f32);
+        let seam_x = vx + vw * (PLM_W as f32 / COMP_W as f32);
 
         if self.show_guides {
             let g_col = Color::from_rgba(78, 214, 255, 185);
@@ -698,11 +916,11 @@ impl PhiraLiveDashboard {
                     .draw_using(&PGR_FONT);
             };
             draw_tag(ui, vx + 8.0, vy + 8.0, "PLT · 3072×400");
-            draw_tag(ui, vx + 8.0, seam_y + 8.0, "PL · 2348×1760");
-            draw_tag(ui, seam_x + 8.0, seam_y + 8.0, "PLM · 724×1760");
+            draw_tag(ui, vx + 8.0, seam_y + 8.0, "PLM · 768×1760");
+            draw_tag(ui, seam_x + 8.0, seam_y + 8.0, "PL · 2304×1760");
         }
 
-        // Interactive click-through on PLM player rows (and PL settlement standings!) in Tournament Mode!
+        // Interactive click-through on PLM player rows (left) and PL settlement standings (right) in Tournament Mode!
         if ctx.clicked
             && host_tournament_mode()
             && ctx.mx >= vx
@@ -710,7 +928,7 @@ impl PhiraLiveDashboard {
             && ctx.my >= seam_y
             && ctx.my <= vy + vh
         {
-            if ctx.mx >= seam_x {
+            if ctx.mx <= seam_x {
                 let rel_y = ((ctx.my - seam_y) / (vy + vh - seam_y).max(1.0)).clamp(0.0, 1.0);
                 let plm_y = (rel_y * 1760.0).round() as i32;
                 if let Some((slot, peer_ip)) = crate::meta_window::hit_test_tournament_y(plm_y) {
@@ -721,8 +939,27 @@ impl PhiraLiveDashboard {
                         ToastKind::Info,
                     );
                 }
+            } else if is_in_game_scene() {
+                let (vmode, vslots) = resolve_tournament_view_slots();
+                if vslots.len() >= 2 && !matches!(vmode, TournamentViewMode::Single) {
+                    let rx = ((ctx.mx - seam_x) / (vx + vw - seam_x).max(1.0)).clamp(0.0, 1.0);
+                    let ry = ((ctx.my - seam_y) / (vy + vh - seam_y).max(1.0)).clamp(0.0, 1.0);
+                    let picked_slot = match vmode {
+                        TournamentViewMode::Dual => Some(if rx < 0.5 { vslots[0] } else { vslots[1] }),
+                        TournamentViewMode::Quad => {
+                            let qi = (if ry >= 0.5 { 2 } else { 0 }) + (if rx >= 0.5 { 1 } else { 0 });
+                            vslots.get(qi).copied()
+                        }
+                        TournamentViewMode::Single => None,
+                    };
+                    if let Some(slot) = picked_slot {
+                        let letter = (b'A' + (slot % 26)) as char;
+                        set_active_hub_slot(slot);
+                        push_director_toast(format!("主焦点切换至席位 {letter}"), ToastKind::Info);
+                    }
+                }
             } else if crate::mirror::is_tournament_in_settlement() {
-                let pl_x = ((ctx.mx - vx) / (seam_x - vx).max(1.0)) * 2.0 - 1.0;
+                let pl_x = ((ctx.mx - seam_x) / (vx + vw - seam_x).max(1.0)) * 2.0 - 1.0;
                 let top = crate::spout_out::PL_H as f32 / PL_W as f32;
                 let pl_y = (((ctx.my - seam_y) / (vy + vh - seam_y).max(1.0)) * 2.0 - 1.0) * top;
                 if (0.298..=0.892).contains(&pl_x) {
@@ -781,292 +1018,879 @@ impl PhiraLiveDashboard {
         let iw = dw - 28.0;
         let mut y = dy + 14.0;
 
-        // ===== SECTION 1: Spout2 Output =====
+        // ===== SECTION 1: Single Composite Spout2 Output =====
         ctx.draw_section_label(ui, ix, y + 8.0, "画面输出", "");
-        y += 26.0;
+        y += 24.0;
 
-        let cur_topo = get_topology();
         let half_w = (iw - 8.0) * 0.5;
         if ctx.draw_button(
             ui,
             ix,
             y,
-            half_w,
-            30.0,
-            "合并输出",
-            cur_topo == SpoutTopology::Composite,
+            iw,
+            28.0,
+            "Spout2: PhiraLive",
             false,
-            12.5,
-        ) && cur_topo != SpoutTopology::Composite
-        {
-            set_topology(SpoutTopology::Composite);
-            push_director_toast("已切换为合并输出: PhiraLive (3072×2160)", ToastKind::Ok);
-        }
-        if ctx.draw_button(
-            ui,
-            ix + half_w + 8.0,
-            y,
-            half_w,
-            30.0,
-            "分离输出",
-            cur_topo == SpoutTopology::SplitThree,
             false,
-            12.5,
-        ) && cur_topo != SpoutTopology::SplitThree
-        {
-            set_topology(SpoutTopology::SplitThree);
-            push_director_toast(
-                "已切换为分离输出: PhiraLive-PL / PLT / PLM",
-                ToastKind::Info,
-            );
+            11.5,
+        ) {
+            copy_text_to_clipboard("PhiraLive");
+            push_director_toast("已复制 Spout2 源名", ToastKind::Ok);
         }
-        y += 37.0;
-
-        let topo_hint = match cur_topo {
-            SpoutTopology::Composite => "Spout2: PhiraLive (3072×2160)",
-            SpoutTopology::SplitThree => "Spout2: PhiraLive-PL / -PLT / -PLM",
-        };
-        ui.text(topo_hint)
-            .pos(ctx.ux(ix), ctx.uy(y + 7.0))
-            .anchor(0.0, 0.5)
-            .no_baseline()
-            .max_width(ctx.us(iw))
-            .size(ctx.tsz(11.5))
-            .color(Color::from_rgba(148, 168, 194, 225))
-            .draw();
-        y += 22.0;
+        y += 35.0;
 
         ui.fill_rect(ctx.rect(dx, y, dw, 1.0), Color::from_rgba(255, 255, 255, 18));
-        y += 12.0;
+        y += 10.0;
 
         // ===== SECTION 2: Operation Mode (Normal vs Tournament) =====
         ctx.draw_section_label(ui, ix, y + 8.0, "模式", "");
-        y += 26.0;
+        y += 24.0;
 
         let is_tm = host_tournament_mode();
-        if ctx.draw_button(ui, ix, y, half_w, 30.0, "普通模式", !is_tm, false, 12.5) && is_tm {
+        if ctx.draw_button(ui, ix, y, half_w, 29.0, "普通模式", !is_tm, false, 12.5) && is_tm {
             set_host_tournament_mode(false);
             push_director_toast("已切换为普通模式", ToastKind::Info);
         }
-        if ctx.draw_button(ui, ix + half_w + 8.0, y, half_w, 30.0, "赛事模式", is_tm, false, 12.5)
+        if ctx.draw_button(ui, ix + half_w + 8.0, y, half_w, 29.0, "赛事模式", is_tm, false, 12.5)
             && !is_tm
         {
             self.valid_ips = get_valid_lan_ips();
             set_host_tournament_mode(true);
             push_director_toast("已切换为赛事模式", ToastKind::Ok);
         }
-        y += 40.0;
+        y += 37.0;
 
         ui.fill_rect(ctx.rect(dx, y, dw, 1.0), Color::from_rgba(255, 255, 255, 18));
-        y += 12.0;
+        y += 10.0;
 
         if is_tm {
-            // ==================== TOURNAMENT MODE CONTROLS ====================
-            ctx.draw_section_label(ui, ix, y + 8.0, "本机 IP (点击复制)", "");
-            y += 24.0;
-
-            let ips_to_show: Vec<(String, String)> = if self.valid_ips.is_empty() {
-                vec![("LAN".to_string(), self.lan_ip.clone())]
-            } else {
-                self.valid_ips.iter().take(3).cloned().collect()
-            };
-            for (nic_name, ip) in &ips_to_show {
-                let row_h = 26.0;
-                let hov = ctx.hovered(ix, y, iw, row_h);
-                ctx.draw_card(
-                    ui,
-                    ix,
-                    y,
-                    iw,
-                    row_h,
-                    if hov {
-                        Color::from_rgba(52, 138, 198, 65)
-                    } else {
-                        Color::from_rgba(12, 17, 28, 165)
-                    },
-                    Color::from_rgba(255, 255, 255, if hov { 48 } else { 18 }),
-                );
-                ui.text(nic_name)
-                    .pos(ctx.ux(ix + 10.0), ctx.uy(y + row_h * 0.5))
-                    .anchor(0.0, 0.5)
-                    .no_baseline()
-                    .max_width(ctx.us(iw * 0.52))
-                    .size(ctx.tsz(12.0))
-                    .color(Color::from_rgba(168, 184, 206, 235))
-                    .draw();
-                ui.text(ip)
-                    .pos(ctx.ux(ix + iw - 10.0), ctx.uy(y + row_h * 0.5))
-                    .anchor(1.0, 0.5)
-                    .no_baseline()
-                    .size(ctx.tsz(12.5))
-                    .color(Color::from_rgba(132, 220, 255, 248))
-                    .draw_using(&PGR_FONT);
-                if hov && ctx.clicked {
-                    copy_text_to_clipboard(ip);
-                    push_director_toast(format!("已复制赛事主机 IP: {ip}"), ToastKind::Ok);
-                }
-                y += row_h + 5.0;
-            }
-
-            y += 4.0;
-            // Tournament Judge Mode Selector (Default / Phigros / Challenge)
-            ctx.draw_section_label(ui, ix, y + 8.0, "判定", "");
-            y += 23.0;
-            let cur_jm = host_tournament_judge_mode();
-            let tri_w = (iw - 12.0) / 3.0;
-            let modes = [
-                (crate::config::JudgeMode::Default, "默认"),
-                (crate::config::JudgeMode::Phigros, "Phigros"),
-                (crate::config::JudgeMode::Challenge, "课题模式"),
-            ];
-            for (mi, (m, lbl)) in modes.iter().enumerate() {
-                let bx = ix + mi as f32 * (tri_w + 6.0);
-                if ctx.draw_button(ui, bx, y, tri_w, 26.0, lbl, cur_jm == *m, false, 11.5) && cur_jm != *m {
-                    set_host_tournament_judge_mode(*m);
-                    push_director_toast(format!("已切换赛事判定规则: {lbl}"), ToastKind::Ok);
-                }
-            }
-            y += 33.0;
+            // ==================== TOURNAMENT MODE DIRECTOR DOCK ====================
+            self.queue_focus = QueueInputFocus::None;
 
             let clients = list_hub_clients();
             let active_slot = get_active_hub_slot();
             let ready_cnt = clients.iter().filter(|c| c.chart_ready).count();
-            let delay_ms = crate::mirror::tournament_uniform_delay_ms();
-            let delay_tag = if crate::mirror::is_tournament_delay_locked() {
-                format!("延迟 {delay_ms}ms 锁定")
+            let match_sum = get_match_summary();
+            let pool_items = list_pool();
+
+            // Sub-tabs: [设备与名册] [赛制与多屏] [图池与BP]
+            let tab_w = (iw - 12.0) / 3.0;
+            let pool_lbl = if pool_items.is_empty() {
+                "图池与BP".to_string()
             } else {
-                format!("延迟 {delay_ms}ms")
+                format!("图池 ({})", pool_items.len())
             };
-            let dev_hdr = format!(
-                "参赛设备 ({} 台 · 就绪 {}/{} · {})",
-                clients.len(),
-                ready_cnt,
-                clients.len(),
-                delay_tag
-            );
-            ctx.draw_section_label(ui, ix, y + 8.0, &dev_hdr, "");
-            if ctx.draw_button(ui, ix + iw - 68.0, y - 3.0, 68.0, 22.0, "重置总分", false, false, 11.0)
-            {
-                reset_tournament_total_scores();
+            let tabs = [
+                (TournamentDockTab::Roster, "设备与名册"),
+                (TournamentDockTab::MatchView, "赛制与多屏"),
+                (TournamentDockTab::PoolBp, pool_lbl.as_str()),
+            ];
+            for (ti, (tval, tlbl)) in tabs.iter().enumerate() {
+                let tx = ix + ti as f32 * (tab_w + 6.0);
+                if ctx.draw_button(ui, tx, y, tab_w, 27.0, tlbl, self.tournament_tab == *tval, false, 11.5) {
+                    self.tournament_tab = *tval;
+                }
             }
-            y += 25.0;
+            y += 35.0;
 
             let in_match = is_in_game_scene() || crate::mirror::tournament_host_clock_sec().is_some();
             let in_settlement = !in_match && crate::mirror::is_tournament_in_settlement();
-            let bottom_reserved = if in_match || in_settlement { 126.0 } else { 92.0 };
-            let list_avail_h = (dy + dh - y - bottom_reserved).max(42.0);
-            let row_h = 30.0;
-            let max_vis = ((list_avail_h / (row_h + 4.0)).floor() as usize).clamp(1, 8);
+            let bottom_reserved = if in_match || in_settlement { 120.0 } else { 86.0 };
+            let content_bot = (dy + dh - bottom_reserved).max(y + 40.0);
 
-            if clients.is_empty() {
-                ctx.draw_card(
-                    ui,
-                    ix,
-                    y,
-                    iw,
-                    40.0,
-                    Color::from_rgba(12, 16, 26, 150),
-                    Color::from_rgba(255, 255, 255, 16),
-                );
-                ui.text("平板主页左侧连点 9 次输入上方 IP 加入")
-                    .pos(ctx.ux(ix + iw * 0.5), ctx.uy(y + 20.0))
-                    .anchor(0.5, 0.5)
-                    .no_baseline()
-                    .size(ctx.tsz(12.0))
-                    .color(Color::from_rgba(148, 163, 184, 210))
-                    .draw();
-            } else {
-                for client in clients.iter().take(max_vis) {
-                    let is_act = client.slot == active_slot;
-                    let letter = (b'A' + (client.slot % 26)) as char;
-                    let hov = ctx.hovered(ix, y, iw, row_h);
+            match self.tournament_tab {
+                TournamentDockTab::Roster => {
+                    ctx.draw_section_label(ui, ix, y + 7.0, "本机 IP", "");
+                    y += 22.0;
+
+                    let ips_to_show: Vec<(String, String)> = if self.valid_ips.is_empty() {
+                        vec![("LAN".to_string(), self.lan_ip.clone())]
+                    } else {
+                        self.valid_ips.iter().take(3).cloned().collect()
+                    };
+                    for (nic_name, ip) in &ips_to_show {
+                        let row_h = 24.0;
+                        let hov = ctx.hovered(ix, y, iw, row_h);
+                        ctx.draw_card(
+                            ui,
+                            ix,
+                            y,
+                            iw,
+                            row_h,
+                            if hov {
+                                Color::from_rgba(52, 138, 198, 65)
+                            } else {
+                                Color::from_rgba(12, 17, 28, 165)
+                            },
+                            Color::from_rgba(255, 255, 255, if hov { 48 } else { 18 }),
+                        );
+                        ui.text(nic_name)
+                            .pos(ctx.ux(ix + 10.0), ctx.uy(y + row_h * 0.5))
+                            .anchor(0.0, 0.5)
+                            .no_baseline()
+                            .max_width(ctx.us(iw * 0.52))
+                            .size(ctx.tsz(11.5))
+                            .color(Color::from_rgba(168, 184, 206, 235))
+                            .draw();
+                        ui.text(ip)
+                            .pos(ctx.ux(ix + iw - 10.0), ctx.uy(y + row_h * 0.5))
+                            .anchor(1.0, 0.5)
+                            .no_baseline()
+                            .size(ctx.tsz(12.0))
+                            .color(Color::from_rgba(132, 220, 255, 248))
+                            .draw_using(&PGR_FONT);
+                        if hov && ctx.clicked {
+                            copy_text_to_clipboard(ip);
+                            push_director_toast(format!("已复制赛事主机 IP: {ip}"), ToastKind::Ok);
+                        }
+                        y += row_h + 4.0;
+                    }
+
+                    y += 3.0;
+                    ctx.draw_section_label(ui, ix, y + 7.0, "判定", "");
+                    y += 21.0;
+                    let cur_jm = host_tournament_judge_mode();
+                    let tri_w = (iw - 12.0) / 3.0;
+                    let modes = [
+                        (crate::config::JudgeMode::Default, "默认"),
+                        (crate::config::JudgeMode::Phigros, "Phigros"),
+                        (crate::config::JudgeMode::Challenge, "课题模式"),
+                    ];
+                    for (mi, (m, lbl)) in modes.iter().enumerate() {
+                        let bx = ix + mi as f32 * (tri_w + 6.0);
+                        if ctx.draw_button(ui, bx, y, tri_w, 25.0, lbl, cur_jm == *m, false, 11.5) && cur_jm != *m {
+                            set_host_tournament_judge_mode(*m);
+                            push_director_toast(format!("已切换赛事判定: {lbl}"), ToastKind::Ok);
+                        }
+                    }
+                    y += 31.0;
+
+                    let delay_ms = crate::mirror::tournament_uniform_delay_ms();
+                    let delay_tag = if crate::mirror::is_tournament_delay_locked() {
+                        format!("{delay_ms}ms 锁定")
+                    } else {
+                        format!("{delay_ms}ms")
+                    };
+                    let dev_hdr = format!(
+                        "参赛设备 ({} 台 · 就绪 {}/{} · {})",
+                        clients.len(),
+                        ready_cnt,
+                        clients.len(),
+                        delay_tag
+                    );
+                    ctx.draw_section_label(ui, ix, y + 7.0, &dev_hdr, "");
+                    if ctx.draw_button(ui, ix + iw - 66.0, y - 3.0, 66.0, 21.0, "重置总分", false, false, 10.5)
+                    {
+                        reset_tournament_total_scores();
+                    }
+                    y += 23.0;
+
+                    let list_avail_h = (content_bot - y).max(38.0);
+                    let row_h = 34.0;
+                    let max_vis = ((list_avail_h / (row_h + 4.0)).floor() as usize).clamp(1, 10);
+
+                    if ctx.hovered(ix, y, iw, list_avail_h) {
+                        let (_, wy) = mouse_wheel();
+                        if wy > 0.1 {
+                            self.roster_scroll = self.roster_scroll.saturating_sub(1);
+                        } else if wy < -0.1 && self.roster_scroll + max_vis < clients.len() {
+                            self.roster_scroll += 1;
+                        }
+                    }
+                    let max_sc = clients.len().saturating_sub(max_vis);
+                    if self.roster_scroll > max_sc {
+                        self.roster_scroll = max_sc;
+                    }
+
+                    if clients.is_empty() {
+                        ctx.draw_card(
+                            ui,
+                            ix,
+                            y,
+                            iw,
+                            40.0,
+                            Color::from_rgba(12, 16, 26, 150),
+                            Color::from_rgba(255, 255, 255, 16),
+                        );
+                        ui.text("等待设备连接")
+                            .pos(ctx.ux(ix + iw * 0.5), ctx.uy(y + 20.0))
+                            .anchor(0.5, 0.5)
+                            .no_baseline()
+                            .size(ctx.tsz(11.5))
+                            .color(Color::from_rgba(148, 163, 184, 210))
+                            .draw();
+                    } else {
+                        for client in clients.iter().skip(self.roster_scroll).take(max_vis) {
+                            let is_act = client.slot == active_slot;
+                            let letter = (b'A' + (client.slot % 26)) as char;
+                            let hov_row = ctx.hovered(ix, y, iw, row_h);
+                            ctx.draw_card(
+                                ui,
+                                ix,
+                                y,
+                                iw,
+                                row_h,
+                                if is_act {
+                                    Color::from_rgba(32, 118, 178, 108)
+                                } else if hov_row {
+                                    Color::from_rgba(255, 255, 255, 22)
+                                } else {
+                                    Color::from_rgba(12, 17, 28, 155)
+                                },
+                                if is_act {
+                                    Color::from_rgba(104, 216, 255, 125)
+                                } else {
+                                    Color::from_rgba(255, 255, 255, 18)
+                                },
+                            );
+
+                            let rcy = y + row_h * 0.5;
+                            // [Seat A] click to cycle seat binding
+                            let seat_btn_x = ix + 5.0;
+                            let seat_btn_w = 24.0;
+                            let seat_clicked = ctx.draw_button(
+                                ui,
+                                seat_btn_x,
+                                rcy - 11.0,
+                                seat_btn_w,
+                                22.0,
+                                &letter.to_string(),
+                                is_act,
+                                false,
+                                12.0,
+                            );
+                            if seat_clicked {
+                                cycle_hub_client_slot(&client.client_id);
+                            }
+
+                            // [Team] click to cycle 个人 / 红 / 蓝
+                            let team_btn_x = seat_btn_x + seat_btn_w + 4.0;
+                            let team_btn_w = 34.0;
+                            let (t_lbl, t_bg, t_rim) = match client.team {
+                                1 => ("红", Color::from_rgba(168, 42, 62, 185), Color::from_rgba(255, 108, 128, 180)),
+                                2 => ("蓝", Color::from_rgba(28, 112, 186, 185), Color::from_rgba(98, 198, 255, 180)),
+                                _ => ("个人", Color::from_rgba(22, 30, 46, 165), Color::from_rgba(255, 255, 255, 28)),
+                            };
+                            let hov_tm = ctx.hovered(team_btn_x, rcy - 11.0, team_btn_w, 22.0);
+                            ctx.draw_card(ui, team_btn_x, rcy - 11.0, team_btn_w, 22.0, t_bg, t_rim);
+                            ui.text(t_lbl)
+                                .pos(ctx.ux(team_btn_x + team_btn_w * 0.5), ctx.uy(rcy))
+                                .anchor(0.5, 0.5)
+                                .no_baseline()
+                                .size(ctx.tsz(10.5))
+                                .color(WHITE)
+                                .draw();
+                            if hov_tm && ctx.clicked {
+                                cycle_hub_client_team(&client.client_id);
+                            }
+
+                            // Ready dot + Player Name (or IP) + [改名]
+                            let dot_c = if !client.online {
+                                Color::from_rgba(255, 108, 120, 245)
+                            } else if client.chart_ready {
+                                Color::from_rgba(88, 238, 156, 245)
+                            } else {
+                                Color::from_rgba(255, 208, 96, 230)
+                            };
+                            let info_x = team_btn_x + team_btn_w + 9.0;
+                            ui.fill_circle(ctx.ux(info_x), ctx.uy(rcy), ctx.us(3.0), dot_c);
+
+                            let edit_btn_w = 34.0;
+                            let edit_btn_x = ix + iw - 118.0;
+                            let name_disp = if client.player_name.trim().is_empty() {
+                                client.peer_ip.clone()
+                            } else {
+                                client.player_name.clone()
+                            };
+                            ui.text(&name_disp)
+                                .pos(ctx.ux(info_x + 8.0), ctx.uy(rcy))
+                                .anchor(0.0, 0.5)
+                                .no_baseline()
+                                .max_width(ctx.us((edit_btn_x - info_x - 12.0).max(28.0)))
+                                .size(ctx.tsz(11.5))
+                                .color(if client.player_name.trim().is_empty() {
+                                    Color::from_rgba(182, 198, 220, 225)
+                                } else {
+                                    WHITE
+                                })
+                                .draw();
+
+                            let edit_clicked = ctx.draw_button(
+                                ui,
+                                edit_btn_x,
+                                rcy - 10.5,
+                                edit_btn_w,
+                                21.0,
+                                "改名",
+                                false,
+                                false,
+                                10.0,
+                            );
+                            if edit_clicked {
+                                self.edit_modal = Some(PldEditModal {
+                                    title: format!("绑定席位 {letter} 选手名称 ({})", client.peer_ip),
+                                    value: client.player_name.clone(),
+                                    max_chars: 24,
+                                    target: PldEditTarget::PlayerName {
+                                        client_id: client.client_id.clone(),
+                                        seat: letter,
+                                    },
+                                });
+                            }
+
+                            let (rtt_txt, rtt_col) = if !client.online {
+                                ("断连".to_string(), Color::from_rgba(255, 112, 124, 248))
+                            } else {
+                                match client.rtt_ms {
+                                    Some(ms) if ms <= 15 => (format!("{ms}ms"), Color::from_rgba(92, 238, 168, 245)),
+                                    Some(ms) if ms <= 40 => (format!("{ms}ms"), Color::from_rgba(255, 214, 108, 245)),
+                                    Some(ms) => (format!("{ms}ms"), Color::from_rgba(255, 134, 146, 248)),
+                                    None => ("--".to_string(), Color::from_rgba(136, 152, 178, 185)),
+                                }
+                            };
+                            ui.text(rtt_txt)
+                                .pos(ctx.ux(ix + iw - 54.0), ctx.uy(rcy))
+                                .anchor(1.0, 0.5)
+                                .no_baseline()
+                                .size(ctx.tsz(10.5))
+                                .color(rtt_col)
+                                .draw_using(&PGR_FONT);
+
+                            ui.text(format!("{:07}", client.live_score))
+                                .pos(ctx.ux(ix + iw - 6.0), ctx.uy(rcy))
+                                .anchor(1.0, 0.5)
+                                .no_baseline()
+                                .size(ctx.tsz(11.0))
+                                .color(WHITE)
+                                .draw_using(&PGR_FONT);
+
+                            if hov_row && ctx.clicked && !seat_clicked && !hov_tm && !edit_clicked {
+                                set_active_hub_slot(client.slot);
+                                push_director_toast(
+                                    format!("已切屏至席位 {letter} ({})", client.display_label()),
+                                    ToastKind::Info,
+                                );
+                            }
+                            y += row_h + 4.0;
+                        }
+                    }
+                }
+                TournamentDockTab::MatchView => {
+                    // 1. Match Format: 积分赛 / BO1 / BO3 / BO5 / BO7
+                    ctx.draw_section_label(ui, ix, y + 7.0, "赛制", "");
+                    y += 22.0;
+                    let fmts = [
+                        (TournamentFormat::Points, "积分"),
+                        (TournamentFormat::Bo1, "BO1"),
+                        (TournamentFormat::Bo3, "BO3"),
+                        (TournamentFormat::Bo5, "BO5"),
+                        (TournamentFormat::Bo7, "BO7"),
+                    ];
+                    let fw = (iw - 16.0) / 5.0;
+                    for (fi, (fval, flbl)) in fmts.iter().enumerate() {
+                        let fx = ix + fi as f32 * (fw + 4.0);
+                        if ctx.draw_button(ui, fx, y, fw, 26.0, flbl, match_sum.format == *fval, false, 11.5)
+                            && match_sum.format != *fval
+                        {
+                            set_tournament_format(*fval);
+                            hub_broadcast_tournament_sync();
+                            push_director_toast(format!("已切换赛制: {}", fval.label()), ToastKind::Ok);
+                        }
+                    }
+                    y += 34.0;
+
+                    // 2. BO Series Scoreboard & Team Name Editor
+                    ctx.draw_section_label(ui, ix, y + 7.0, "大比分", "");
+                    if ctx.draw_button(ui, ix + iw - 68.0, y - 3.0, 68.0, 21.0, "重置比分", false, false, 10.5)
+                    {
+                        reset_series_scores();
+                        hub_broadcast_tournament_sync();
+                        push_director_toast("已重置大比分", ToastKind::Info);
+                    }
+                    y += 23.0;
+
                     ctx.draw_card(
                         ui,
                         ix,
                         y,
                         iw,
-                        row_h,
-                        if is_act {
-                            Color::from_rgba(32, 118, 178, 108)
-                        } else if hov {
-                            Color::from_rgba(255, 255, 255, 22)
-                        } else {
-                            Color::from_rgba(12, 17, 28, 155)
-                        },
-                        if is_act {
-                            Color::from_rgba(104, 216, 255, 125)
-                        } else {
-                            Color::from_rgba(255, 255, 255, 18)
-                        },
+                        68.0,
+                        Color::from_rgba(12, 17, 28, 175),
+                        Color::from_rgba(255, 255, 255, 22),
                     );
-                    let rcy = y + row_h * 0.5;
-                    ui.text(letter.to_string())
-                        .pos(ctx.ux(ix + 11.0), ctx.uy(rcy))
-                        .anchor(0.0, 0.5)
+                    let team_btn_w = (iw - 24.0) * 0.5;
+                    if ctx.draw_button(
+                        ui,
+                        ix + 8.0,
+                        y + 6.0,
+                        team_btn_w,
+                        24.0,
+                        &format!("红: {}", match_sum.red_name),
+                        false,
+                        false,
+                        11.5,
+                    ) {
+                        self.edit_modal = Some(PldEditModal {
+                            title: "修改红方名称".to_string(),
+                            value: match_sum.red_name.clone(),
+                            max_chars: 20,
+                            target: PldEditTarget::TeamName { team: 1 },
+                        });
+                    }
+                    if ctx.draw_button(
+                        ui,
+                        ix + 16.0 + team_btn_w,
+                        y + 6.0,
+                        team_btn_w,
+                        24.0,
+                        &format!("蓝: {}", match_sum.blue_name),
+                        false,
+                        false,
+                        11.5,
+                    ) {
+                        self.edit_modal = Some(PldEditModal {
+                            title: "修改蓝方名称".to_string(),
+                            value: match_sum.blue_name.clone(),
+                            max_chars: 20,
+                            target: PldEditTarget::TeamName { team: 2 },
+                        });
+                    }
+
+                    let sy = y + 37.0;
+                    if ctx.draw_button(ui, ix + 8.0, sy, 28.0, 24.0, "-", false, false, 13.0) {
+                        adjust_series_wins(1, -1);
+                        hub_broadcast_tournament_sync();
+                    }
+                    if ctx.draw_button(ui, ix + 40.0, sy, 28.0, 24.0, "+", false, false, 13.0) {
+                        adjust_series_wins(1, 1);
+                        hub_broadcast_tournament_sync();
+                    }
+                    let score_mid = format!("{}   :   {}", match_sum.red_wins, match_sum.blue_wins);
+                    ui.text(score_mid)
+                        .pos(ctx.ux(ix + iw * 0.5), ctx.uy(sy + 12.0))
+                        .anchor(0.5, 0.5)
                         .no_baseline()
-                        .size(ctx.tsz(14.5))
-                        .color(if is_act {
-                            Color::from_rgba(120, 228, 255, 255)
-                        } else {
-                            WHITE
-                        })
+                        .size(ctx.tsz(15.5))
+                        .color(Color::from_rgba(250, 218, 118, 255))
                         .draw_using(&PGR_FONT);
+                    if ctx.draw_button(ui, ix + iw - 68.0, sy, 28.0, 24.0, "-", false, false, 13.0) {
+                        adjust_series_wins(2, -1);
+                        hub_broadcast_tournament_sync();
+                    }
+                    if ctx.draw_button(ui, ix + iw - 36.0, sy, 28.0, 24.0, "+", false, false, 13.0) {
+                        adjust_series_wins(2, 1);
+                        hub_broadcast_tournament_sync();
+                    }
+                    y += 76.0;
 
-                    let dot_c = if client.chart_ready {
-                        Color::from_rgba(88, 238, 156, 245)
-                    } else {
-                        Color::from_rgba(255, 208, 96, 230)
-                    };
-                    ui.fill_circle(ctx.ux(ix + 34.0), ctx.uy(rcy), ctx.us(3.2), dot_c);
+                    // 3. Multi-View Broadcast Switcher (Always 1 Spout2 output)
+                    ctx.draw_section_label(ui, ix, y + 7.0, "播出画面", "");
+                    y += 22.0;
+                    let vmodes = [
+                        (TournamentViewMode::Single, "单屏"),
+                        (TournamentViewMode::Dual, "双屏"),
+                        (TournamentViewMode::Quad, "四屏"),
+                    ];
+                    let vw_btn = (iw - 12.0) / 3.0;
+                    for (vi, (vm, vlbl)) in vmodes.iter().enumerate() {
+                        let vx_b = ix + vi as f32 * (vw_btn + 6.0);
+                        if ctx.draw_button(ui, vx_b, y, vw_btn, 28.0, vlbl, match_sum.view_mode == *vm, false, 12.0)
+                            && match_sum.view_mode != *vm
+                        {
+                            set_view_mode(*vm);
+                            push_director_toast(format!("已切换播出画面: {}", vm.label()), ToastKind::Ok);
+                        }
+                    }
+                    y += 35.0;
 
-                    ui.text(&client.peer_ip)
-                        .pos(ctx.ux(ix + 44.0), ctx.uy(rcy))
-                        .anchor(0.0, 0.5)
-                        .no_baseline()
-                        .size(ctx.tsz(11.5))
-                        .color(Color::from_rgba(196, 210, 230, 235))
-                        .draw_using(&PGR_FONT);
+                    match match_sum.view_mode {
+                        TournamentViewMode::Single => {
+                            let n_seats = clients.len().max(2).min(6);
+                            let sw = (iw - (n_seats as f32 - 1.0) * 5.0) / n_seats as f32;
+                            for si in 0..n_seats {
+                                let sl = clients.get(si).map(|c| c.slot).unwrap_or(si as u8);
+                                let ch = (b'A' + (sl % 26)) as char;
+                                let bx = ix + si as f32 * (sw + 5.0);
+                                if ctx.draw_button(ui, bx, y, sw, 26.0, &format!("机位 {ch}"), active_slot == sl, false, 11.5)
+                                {
+                                    set_active_hub_slot(sl);
+                                }
+                            }
+                            y += 34.0;
+                        }
+                        TournamentViewMode::Dual => {
+                            let (dl, dr) = get_dual_slots();
+                            let cl = (b'A' + (dl % 26)) as char;
+                            let cr = (b'A' + (dr % 26)) as char;
+                            let bw3 = (iw - 12.0) / 3.0;
+                            if ctx.draw_button(ui, ix, y, bw3, 27.0, &format!("左屏: {cl}"), false, false, 11.5) {
+                                let mut nl = (dl + 1) % 6;
+                                if nl == dr {
+                                    nl = (nl + 1) % 6;
+                                }
+                                set_dual_slots(nl, dr);
+                            }
+                            if ctx.draw_button(ui, ix + bw3 + 6.0, y, bw3, 27.0, "左右互换", false, false, 11.5) {
+                                set_dual_slots(dr, dl);
+                            }
+                            if ctx.draw_button(ui, ix + (bw3 + 6.0) * 2.0, y, bw3, 27.0, &format!("右屏: {cr}"), false, false, 11.5)
+                            {
+                                let mut nr = (dr + 1) % 6;
+                                if nr == dl {
+                                    nr = (nr + 1) % 6;
+                                }
+                                set_dual_slots(dl, nr);
+                            }
+                            y += 35.0;
+                        }
+                        TournamentViewMode::Quad => {
+                            let (_, qslots) = resolve_tournament_view_slots();
+                            let names: Vec<String> = qslots
+                                .iter()
+                                .map(|&s| ((b'A' + (s % 26)) as char).to_string())
+                                .collect();
+                            let focus_c = (b'A' + (active_slot % 26)) as char;
+                            ui.text(format!(
+                                "同屏: {}  ·  焦点: {focus_c}",
+                                if names.is_empty() { "无".to_string() } else { names.join(" / ") }
+                            ))
+                            .pos(ctx.ux(ix), ctx.uy(y + 12.0))
+                            .anchor(0.0, 0.5)
+                            .no_baseline()
+                            .size(ctx.tsz(11.5))
+                            .color(Color::from_rgba(168, 188, 214, 235))
+                            .draw();
+                            y += 30.0;
+                        }
+                    }
 
-                    let (rtt_txt, rtt_col) = match client.rtt_ms {
-                        Some(ms) if ms <= 15 => (format!("{ms}ms"), Color::from_rgba(92, 238, 168, 245)),
-                        Some(ms) if ms <= 40 => (format!("{ms}ms"), Color::from_rgba(255, 214, 108, 245)),
-                        Some(ms) => (format!("{ms}ms"), Color::from_rgba(255, 134, 146, 248)),
-                        None => ("--ms".to_string(), Color::from_rgba(136, 152, 178, 185)),
-                    };
-                    ui.text(rtt_txt)
-                        .pos(ctx.ux(ix + iw - 86.0), ctx.uy(rcy))
-                        .anchor(1.0, 0.5)
-                        .no_baseline()
-                        .size(ctx.tsz(11.0))
-                        .color(rtt_col)
-                        .draw_using(&PGR_FONT);
-
-                    ui.text(format!("{:07}", client.live_score))
-                        .pos(ctx.ux(ix + iw - 10.0), ctx.uy(rcy))
-                        .anchor(1.0, 0.5)
-                        .no_baseline()
-                        .size(ctx.tsz(12.5))
-                        .color(WHITE)
-                        .draw_using(&PGR_FONT);
-
-                    if hov && ctx.clicked {
-                        set_active_hub_slot(client.slot);
+                    // 4. Standalone Host Shader Toggle
+                    let sh = host_shader_enabled();
+                    let sh_lbl = if sh { "屏元着色器: 开" } else { "屏元着色器: 关" };
+                    if y + 28.0 < content_bot
+                        && ctx.draw_button(ui, ix, y, iw, 28.0, sh_lbl, sh, false, 11.5)
+                    {
+                        let next = toggle_host_shader_enabled();
                         push_director_toast(
-                            format!("已切屏至席位 {letter} ({})", client.peer_ip),
+                            if next { "屏元着色器已开启" } else { "屏元着色器已关闭" },
+                            if next { ToastKind::Ok } else { ToastKind::Info },
+                        );
+                    }
+                }
+                TournamentDockTab::PoolBp => {
+                    // 1. Pool Import & Reset Toolbar
+                    let imp_busy = self.importing_pool.load(Ordering::Relaxed);
+                    let w_imp = iw - 122.0;
+                    if ctx.draw_button(
+                        ui,
+                        ix,
+                        y,
+                        w_imp,
+                        27.0,
+                        if imp_busy { "正在导入..." } else { "+ 导入图池" },
+                        false,
+                        true,
+                        11.5,
+                    ) && !imp_busy
+                    {
+                        #[cfg(not(any(
+                            target_os = "android",
+                            target_os = "ios",
+                            target_env = "ohos",
+                            target_arch = "wasm32"
+                        )))]
+                        {
+                            self.importing_pool.store(true, Ordering::SeqCst);
+                            let flag = Arc::clone(&self.importing_pool);
+                            std::thread::spawn(move || {
+                                if let Some(paths) = rfd::FileDialog::new()
+                                    .add_filter("Phira Chart", &["pez", "zip"])
+                                    .pick_files()
+                                {
+                                    match host_tournament_import_pool_zips(paths) {
+                                        Ok(n) => push_director_toast(format!("已导入 {n} 张谱面至图池"), ToastKind::Ok),
+                                        Err(e) => push_director_toast(format!("导入失败: {e}"), ToastKind::Warn),
+                                    }
+                                }
+                                flag.store(false, Ordering::SeqCst);
+                            });
+                        }
+                    }
+                    if ctx.draw_button(ui, ix + w_imp + 4.0, y, 64.0, 27.0, "重置BP", false, false, 11.0) {
+                        reset_pool_statuses();
+                        hub_broadcast_tournament_sync();
+                        push_director_toast("已重置图池全部 Ban/Pick 状态", ToastKind::Info);
+                    }
+                    if ctx.draw_button(ui, ix + w_imp + 72.0, y, 50.0, 27.0, "清空", false, false, 11.0) {
+                        clear_pool();
+                        hub_broadcast_tournament_sync();
+                        push_director_toast("已清空赛事图池", ToastKind::Info);
+                    }
+                    y += 33.0;
+
+                    // 2. Collaborative Client-Server BP Turn Director Controls
+                    let turn_str = match match_sum.current_turn {
+                        Some(t) => {
+                            let who = if let Some(sl) = t.slot {
+                                format!("席位 {}", (b'A' + (sl % 26)) as char)
+                            } else if t.team == 1 {
+                                match_sum.red_name.clone()
+                            } else if t.team == 2 {
+                                match_sum.blue_name.clone()
+                            } else {
+                                "任意".to_string()
+                            };
+                            format!(
+                                "当前回合: {} {}",
+                                who,
+                                if t.is_pick { "选图" } else { "禁图" }
+                            )
+                        }
+                        None => "当前回合: 待机".to_string(),
+                    };
+                    ctx.draw_section_label(ui, ix, y + 6.0, &turn_str, "");
+                    y += 20.0;
+
+                    let b4 = (iw - 12.0) / 4.0;
+                    if ctx.draw_button(ui, ix, y, b4, 24.0, "红先BP", false, false, 10.5) {
+                        start_standard_bp(1);
+                        hub_broadcast_tournament_sync();
+                    }
+                    if ctx.draw_button(ui, ix + b4 + 4.0, y, b4, 24.0, "蓝先BP", false, false, 10.5) {
+                        start_standard_bp(2);
+                        hub_broadcast_tournament_sync();
+                    }
+                    let is_free_pick = match_sum
+                        .current_turn
+                        .is_some_and(|t| t.team == 0 && t.slot.is_none() && t.is_pick);
+                    if ctx.draw_button(ui, ix + (b4 + 4.0) * 2.0, y, b4, 24.0, "自由选图", is_free_pick, false, 10.5) {
+                        assign_bp_turn(0, None, true);
+                        hub_broadcast_tournament_sync();
+                    }
+                    if ctx.draw_button(ui, ix + (b4 + 4.0) * 3.0, y, b4, 24.0, "停止", false, false, 10.5) {
+                        clear_bp_turn();
+                        hub_broadcast_tournament_sync();
+                    }
+                    y += 28.0;
+
+                    let b5 = (iw - 16.0) / 5.0;
+                    let quick_turns = [
+                        (1u8, false, "红Ban"),
+                        (2u8, false, "蓝Ban"),
+                        (1u8, true, "红Pick"),
+                        (2u8, true, "蓝Pick"),
+                    ];
+                    for (qi, (qtm, qpick, qlbl)) in quick_turns.iter().enumerate() {
+                        let qx = ix + qi as f32 * (b5 + 4.0);
+                        let is_cur = match_sum
+                            .current_turn
+                            .is_some_and(|t| t.team == *qtm && t.is_pick == *qpick && t.slot.is_none());
+                        if ctx.draw_button(ui, qx, y, b5, 24.0, qlbl, is_cur, false, 10.5) {
+                            assign_bp_turn(*qtm, None, *qpick);
+                            hub_broadcast_tournament_sync();
+                        }
+                    }
+                    let auto_lbl = if match_sum.auto_dispatch_pick {
+                        "自动发:开"
+                    } else {
+                        "自动发:关"
+                    };
+                    if ctx.draw_button(
+                        ui,
+                        ix + 4.0 * (b5 + 4.0),
+                        y,
+                        b5,
+                        24.0,
+                        auto_lbl,
+                        match_sum.auto_dispatch_pick,
+                        false,
+                        10.0,
+                    ) {
+                        let on = toggle_auto_dispatch_pick();
+                        push_director_toast(
+                            if on { "自动下发: 开" } else { "自动下发: 关" },
                             ToastKind::Info,
                         );
                     }
-                    y += row_h + 4.0;
+                    y += 30.0;
+
+                    // 3. Scrollable Map Pool List
+                    let list_h = (content_bot - y).max(38.0);
+                    let row_h = 33.0;
+                    let max_vis = ((list_h / (row_h + 4.0)).floor() as usize).clamp(1, 10);
+
+                    if ctx.hovered(ix, y, iw, list_h) {
+                        let (_, wy) = mouse_wheel();
+                        if wy > 0.1 {
+                            self.pool_scroll = self.pool_scroll.saturating_sub(1);
+                        } else if wy < -0.1 && self.pool_scroll + max_vis < pool_items.len() {
+                            self.pool_scroll += 1;
+                        }
+                    }
+                    let max_ps = pool_items.len().saturating_sub(max_vis);
+                    if self.pool_scroll > max_ps {
+                        self.pool_scroll = max_ps;
+                    }
+
+                    if pool_items.is_empty() {
+                        ctx.draw_card(
+                            ui,
+                            ix,
+                            y,
+                            iw,
+                            42.0,
+                            Color::from_rgba(12, 16, 26, 150),
+                            Color::from_rgba(255, 255, 255, 16),
+                        );
+                        ui.text("暂无图池")
+                            .pos(ctx.ux(ix + iw * 0.5), ctx.uy(y + 21.0))
+                            .anchor(0.5, 0.5)
+                            .no_baseline()
+                            .max_width(ctx.us(iw - 16.0))
+                            .size(ctx.tsz(11.0))
+                            .color(Color::from_rgba(148, 163, 184, 210))
+                            .draw();
+                    } else {
+                        for entry in pool_items.iter().skip(self.pool_scroll).take(max_vis) {
+                            let is_picked = matches!(entry.status, PoolItemStatus::Picked { .. });
+                            let is_banned = matches!(entry.status, PoolItemStatus::Banned { .. });
+                            let is_played = matches!(entry.status, PoolItemStatus::Played { .. });
+                            ctx.draw_card(
+                                ui,
+                                ix,
+                                y,
+                                iw,
+                                row_h,
+                                if is_picked {
+                                    Color::from_rgba(24, 98, 72, 138)
+                                } else if is_banned {
+                                    Color::from_rgba(78, 22, 32, 120)
+                                } else if is_played {
+                                    Color::from_rgba(14, 18, 28, 120)
+                                } else {
+                                    Color::from_rgba(12, 18, 30, 168)
+                                },
+                                if is_picked {
+                                    Color::from_rgba(92, 238, 168, 165)
+                                } else if is_banned {
+                                    Color::from_rgba(255, 98, 118, 110)
+                                } else {
+                                    Color::from_rgba(255, 255, 255, 20)
+                                },
+                            );
+                            let rcy = y + row_h * 0.5;
+
+                            // [TAG] button (click to edit tag e.g. IN1 / AT1 / TB)
+                            let tag_w = 40.0;
+                            if ctx.draw_button(
+                                ui,
+                                ix + 4.0,
+                                rcy - 11.0,
+                                tag_w,
+                                22.0,
+                                &entry.tag,
+                                entry.tag.eq_ignore_ascii_case("TB"),
+                                false,
+                                10.5,
+                            ) {
+                                self.edit_modal = Some(PldEditModal {
+                                    title: format!("修改标签: {}", entry.title),
+                                    value: entry.tag.clone(),
+                                    max_chars: 8,
+                                    target: PldEditTarget::PoolTag {
+                                        chart_key: entry.chart_key.clone(),
+                                    },
+                                });
+                            }
+
+                            let (st_txt, st_col) = match &entry.status {
+                                PoolItemStatus::Available => ("待选".to_string(), Color::from_rgba(148, 168, 194, 210)),
+                                PoolItemStatus::Banned { by_team, .. } => (
+                                    format!("{}BAN", if *by_team > 0 { team_label(*by_team) } else { "" }),
+                                    Color::from_rgba(255, 118, 134, 245),
+                                ),
+                                PoolItemStatus::Picked { by_team, .. } => (
+                                    format!("{}PICK", if *by_team > 0 { team_label(*by_team) } else { "" }),
+                                    Color::from_rgba(98, 242, 168, 250),
+                                ),
+                                PoolItemStatus::Played { .. } => ("完赛".to_string(), Color::from_rgba(168, 180, 198, 195)),
+                            };
+
+                            let btns_left = ix + iw - 102.0;
+                            let title_x = ix + 49.0;
+                            ui.text(&entry.title)
+                                .pos(ctx.ux(title_x), ctx.uy(rcy - 6.0))
+                                .anchor(0.0, 0.5)
+                                .no_baseline()
+                                .max_width(ctx.us((btns_left - title_x - 6.0).max(36.0)))
+                                .size(ctx.tsz(11.0))
+                                .color(if is_banned || is_played {
+                                    Color::from_rgba(168, 180, 200, 200)
+                                } else {
+                                    WHITE
+                                })
+                                .draw();
+                            ui.text(format!("{}  ·  {}", entry.level, st_txt))
+                                .pos(ctx.ux(title_x), ctx.uy(rcy + 7.5))
+                                .anchor(0.0, 0.5)
+                                .no_baseline()
+                                .max_width(ctx.us((btns_left - title_x - 6.0).max(36.0)))
+                                .size(ctx.tsz(9.5))
+                                .color(st_col)
+                                .draw();
+
+                            // Right action buttons: [下发] [Ban/解] [×]
+                            if ctx.draw_button(ui, btns_left, rcy - 10.5, 36.0, 21.0, "下发", is_picked, false, 10.0)
+                            {
+                                set_pool_item_status_manual(
+                                    &entry.chart_key,
+                                    PoolItemStatus::Picked {
+                                        by_team: 0,
+                                        by_name: "导播".to_string(),
+                                    },
+                                );
+                                hub_broadcast_tournament_sync();
+                                if let Err(e) = host_tournament_dispatch_pool_key(&entry.chart_key) {
+                                    push_director_toast(format!("下发失败: {e}"), ToastKind::Warn);
+                                }
+                            }
+                            let ban_lbl = if matches!(entry.status, PoolItemStatus::Available) {
+                                "禁"
+                            } else {
+                                "解"
+                            };
+                            if ctx.draw_button(ui, btns_left + 39.0, rcy - 10.5, 32.0, 21.0, ban_lbl, false, false, 10.0)
+                            {
+                                let next_st = if matches!(entry.status, PoolItemStatus::Available) {
+                                    PoolItemStatus::Banned {
+                                        by_team: 0,
+                                        by_name: "导播".to_string(),
+                                    }
+                                } else {
+                                    PoolItemStatus::Available
+                                };
+                                set_pool_item_status_manual(&entry.chart_key, next_st);
+                                hub_broadcast_tournament_sync();
+                            }
+                            if ctx.draw_button(ui, btns_left + 74.0, rcy - 10.5, 23.0, 21.0, "×", false, false, 11.0)
+                            {
+                                remove_pool_item(&entry.chart_key);
+                                hub_broadcast_tournament_sync();
+                            }
+
+                            y += row_h + 4.0;
+                        }
+                    }
                 }
             }
 
-            // Bottom anchored Tournament Controls: Pause/Resume, Abort (No Score), Settlement Return, Chart Pick, Synchronized Start
-            let act_y = (dy + dh - if in_match || in_settlement { 114.0 } else { 80.0 }).max(y + 6.0);
+            // Bottom-Anchored Tournament Controls (shared across all 3 tournament tabs)
+            let act_y = (dy + dh - if in_match || in_settlement { 112.0 } else { 78.0 }).max(y + 4.0);
             let mut cur_ay = act_y;
             if in_match {
                 let is_p = host_tournament_is_paused();
                 let p_lbl = if is_p { "继续比赛" } else { "暂停比赛" };
-                if ctx.draw_button(ui, ix, cur_ay, half_w, 29.0, p_lbl, is_p, false, 12.0) {
+                if ctx.draw_button(ui, ix, cur_ay, half_w, 28.0, p_lbl, is_p, false, 12.0) {
                     host_tournament_toggle_pause();
                 }
                 if ctx.draw_button(
@@ -1074,75 +1898,116 @@ impl PhiraLiveDashboard {
                     ix + half_w + 8.0,
                     cur_ay,
                     half_w,
-                    29.0,
-                    "提前结束 (不计分)",
+                    28.0,
+                    "提前结束",
                     false,
                     false,
                     11.5,
                 ) {
                     host_tournament_abort_match();
                 }
-                cur_ay += 34.0;
+                cur_ay += 33.0;
             } else if in_settlement {
-                if ctx.draw_button(
-                    ui,
-                    ix,
-                    cur_ay,
-                    iw,
-                    29.0,
-                    "结束结算 / 返回准备",
-                    true,
-                    false,
-                    12.0,
-                ) {
+                let next_lbl = if pool_items.is_empty() {
+                    "结束结算 / 返回准备"
+                } else {
+                    "下一局 / 返回选图"
+                };
+                let w_next = iw - 96.0;
+                if ctx.draw_button(ui, ix, cur_ay, w_next, 28.0, next_lbl, true, false, 11.5) {
                     crate::mirror::host_tournament_finish_settlement();
                 }
-                cur_ay += 34.0;
-            }
-            let pick_busy = self.picking_chart.load(Ordering::Relaxed);
-            let pick_lbl = if pick_busy {
-                "正在下发谱面...".to_string()
-            } else if let Some(cname) = get_host_tournament_chart_name() {
-                format!("赛事谱面: {cname}")
-            } else {
-                "选择并下发赛事谱面 (.pez / .zip)".to_string()
-            };
-            if ctx.draw_button(ui, ix, cur_ay, iw, 32.0, &pick_lbl, false, false, 12.5) && !pick_busy
-            {
-                #[cfg(not(any(
-                    target_os = "android",
-                    target_os = "ios",
-                    target_env = "ohos",
-                    target_arch = "wasm32"
-                )))]
+                if ctx.draw_button(ui, ix + w_next + 6.0, cur_ay, 90.0, 28.0, "重赛本局", false, false, 11.5)
                 {
-                    self.picking_chart.store(true, Ordering::SeqCst);
-                    let flag = Arc::clone(&self.picking_chart);
-                    std::thread::spawn(move || {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Phira Chart", &["pez", "zip"])
-                            .pick_file()
-                        {
-                            if let Err(err) = host_tournament_select_chart_from_zip(path) {
-                                push_director_toast(format!("赛事谱面加载失败: {err}"), ToastKind::Warn);
+                    host_tournament_remake_round();
+                }
+                cur_ay += 33.0;
+            }
+
+            let pick_busy = self.picking_chart.load(Ordering::Relaxed);
+            let picked_entry = match_sum
+                .picked_key
+                .as_deref()
+                .and_then(|k| pool_items.iter().find(|e| e.chart_key == k));
+            if let Some(pe) = picked_entry {
+                let w_disp = iw - 84.0;
+                let disp_lbl = format!("下发选定: [{}] {}", pe.tag, pe.title);
+                if ctx.draw_button(ui, ix, cur_ay, w_disp, 30.0, &disp_lbl, true, false, 11.5) && !pick_busy
+                {
+                    if let Err(e) = host_tournament_dispatch_pool_key(&pe.chart_key) {
+                        push_director_toast(format!("下发失败: {e}"), ToastKind::Warn);
+                    }
+                }
+                if ctx.draw_button(ui, ix + w_disp + 6.0, cur_ay, 78.0, 30.0, "自选.pez", false, false, 11.0)
+                    && !pick_busy
+                {
+                    #[cfg(not(any(
+                        target_os = "android",
+                        target_os = "ios",
+                        target_env = "ohos",
+                        target_arch = "wasm32"
+                    )))]
+                    {
+                        self.picking_chart.store(true, Ordering::SeqCst);
+                        let flag = Arc::clone(&self.picking_chart);
+                        std::thread::spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Phira Chart", &["pez", "zip"])
+                                .pick_file()
+                            {
+                                if let Err(err) = host_tournament_select_chart_from_zip(path) {
+                                    push_director_toast(format!("赛事谱面加载失败: {err}"), ToastKind::Warn);
+                                }
                             }
-                        }
-                        flag.store(false, Ordering::SeqCst);
-                    });
+                            flag.store(false, Ordering::SeqCst);
+                        });
+                    }
+                }
+            } else {
+                let pick_lbl = if pick_busy {
+                    "正在下发...".to_string()
+                } else if let Some(cname) = get_host_tournament_chart_name() {
+                    format!("谱面: {cname}")
+                } else {
+                    "选择谱面".to_string()
+                };
+                if ctx.draw_button(ui, ix, cur_ay, iw, 30.0, &pick_lbl, false, false, 12.0) && !pick_busy
+                {
+                    #[cfg(not(any(
+                        target_os = "android",
+                        target_os = "ios",
+                        target_env = "ohos",
+                        target_arch = "wasm32"
+                    )))]
+                    {
+                        self.picking_chart.store(true, Ordering::SeqCst);
+                        let flag = Arc::clone(&self.picking_chart);
+                        std::thread::spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Phira Chart", &["pez", "zip"])
+                                .pick_file()
+                            {
+                                if let Err(err) = host_tournament_select_chart_from_zip(path) {
+                                    push_director_toast(format!("赛事谱面加载失败: {err}"), ToastKind::Warn);
+                                }
+                            }
+                            flag.store(false, Ordering::SeqCst);
+                        });
+                    }
                 }
             }
 
             let start_lbl = if clients.is_empty() {
-                "全部设备同步开打 (等待设备)".to_string()
+                "同步开打".to_string()
             } else {
-                format!("全部设备同步开打 ({ready_cnt}/{} 就绪 · 1.5s)", clients.len())
+                format!("同步开打 ({ready_cnt}/{})", clients.len())
             };
             if ctx.draw_button(
                 ui,
                 ix,
-                cur_ay + 38.0,
+                cur_ay + 36.0,
                 iw,
-                34.0,
+                33.0,
                 &start_lbl,
                 false,
                 true,
@@ -1291,17 +2156,7 @@ impl PhiraLiveDashboard {
                 if ctx.draw_button(ui, add_x, y, add_w, inp_h, "添加", true, false, 12.0) {
                     self.submit_queue_input();
                 }
-                y += inp_h + 6.0;
-
-                ui.text("支持中英文输入 · Tab 切换框 · Ctrl+V 粘贴 · 回车添加")
-                    .pos(ctx.ux(ix), ctx.uy(y + 6.0))
-                    .anchor(0.0, 0.5)
-                    .no_baseline()
-                    .max_width(ctx.us(iw))
-                    .size(ctx.tsz(10.5))
-                    .color(Color::from_rgba(136, 154, 180, 195))
-                    .draw();
-                y += 18.0;
+                y += inp_h + 10.0;
 
                 ui.fill_rect(ctx.rect(dx, y, dw, 1.0), Color::from_rgba(255, 255, 255, 18));
                 y += 10.0;
@@ -1340,7 +2195,7 @@ impl PhiraLiveDashboard {
                         Color::from_rgba(12, 16, 26, 145),
                         Color::from_rgba(255, 255, 255, 16),
                     );
-                    ui.text("暂无排队曲目，添加后将实时同步至 PLM")
+                    ui.text("暂无排队曲目")
                         .pos(ctx.ux(ix + iw * 0.5), ctx.uy(y + list_h.min(120.0) * 0.5))
                         .anchor(0.5, 0.5)
                         .no_baseline()
@@ -1487,7 +2342,7 @@ impl PhiraLiveDashboard {
                     ctx.us(3.6),
                     Color::from_rgba(255, 210, 96, 245),
                 );
-                ui.text("等待局域网平板自动发现...")
+                ui.text("等待设备连接")
                     .pos(ctx.ux(ix + 25.0), ctx.uy(y + 17.0))
                     .anchor(0.0, 0.5)
                     .no_baseline()
@@ -1521,43 +2376,27 @@ impl PhiraLiveDashboard {
             }
             y += 38.0;
 
-            // Offload toggles
-            ctx.draw_section_label(ui, ix, y + 8.0, "算力卸载", "");
+            // Offload & render toggles
+            ctx.draw_section_label(ui, ix, y + 8.0, "渲染与卸载", "");
             y += 25.0;
 
-            let ao = host_audio_offload();
-            let ao_lbl = if ao {
-                "平板音频卸载: 已开启 (电脑出声)"
-            } else {
-                "平板音频卸载: 已关闭 (平板出声)"
-            };
-            if ctx.draw_button(ui, ix, y, iw, 30.0, ao_lbl, ao, false, 12.0) {
-                let next = toggle_host_audio_offload();
+            let sh = host_shader_enabled();
+            let sh_lbl = if sh { "屏元着色器: 开" } else { "屏元着色器: 关" };
+            if ctx.draw_button(ui, ix, y, iw, 30.0, sh_lbl, sh, false, 12.0) {
+                let next = toggle_host_shader_enabled();
                 push_director_toast(
-                    if next {
-                        "平板音频卸载已开启（下次进歌生效）"
-                    } else {
-                        "平板音频卸载已关闭"
-                    },
+                    if next { "屏元着色器已开启" } else { "屏元着色器已关闭" },
                     if next { ToastKind::Ok } else { ToastKind::Info },
                 );
             }
             y += 36.0;
 
-            let so = host_shader_offload();
-            let so_lbl = if so {
-                "平板 Shader 卸载: 已开启 (电脑满特效)"
-            } else {
-                "平板 Shader 卸载: 已关闭 (平板本地渲染)"
-            };
-            if ctx.draw_button(ui, ix, y, iw, 30.0, so_lbl, so, false, 12.0) {
-                let next = toggle_host_shader_offload();
+            let ao = host_audio_offload();
+            let ao_lbl = if ao { "音频卸载: 开" } else { "音频卸载: 关" };
+            if ctx.draw_button(ui, ix, y, iw, 30.0, ao_lbl, ao, false, 12.0) {
+                let next = toggle_host_audio_offload();
                 push_director_toast(
-                    if next {
-                        "平板 Shader 卸载已开启（下次进歌生效）"
-                    } else {
-                        "平板 Shader 卸载已关闭"
-                    },
+                    if next { "音频卸载已开启" } else { "音频卸载已关闭" },
                     if next { ToastKind::Ok } else { ToastKind::Info },
                 );
             }
@@ -1690,7 +2529,7 @@ impl PhiraLiveDashboard {
                     off_y,
                     iw,
                     32.0,
-                    "离线渲染回放视频 (.rephi)",
+                    "离线渲染",
                     false,
                     false,
                     12.5,
